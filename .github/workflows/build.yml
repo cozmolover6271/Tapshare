@@ -137,13 +137,32 @@ jobs:
           import org.json.JSONObject
 
           class Rings(c: Context) : View(c) {
-            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 8f; color = 0xFF8F75FF.toInt() }
+            private var mode = 0
+            private var since = 0L
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+            fun go(m: Int) { mode = m; since = SystemClock.uptimeMillis(); invalidate() }
             override fun onDraw(cv: Canvas) {
-              val now = (SystemClock.uptimeMillis() % 2400) / 2400f
-              for (i in 0..2) {
-                val f = (now + i / 3f) % 1f
-                paint.alpha = ((1 - f) * 110).toInt()
-                cv.drawCircle(width / 2f, height * 0.4f, f * width * 0.8f, paint)
+              if (mode == 0) return
+              val t = SystemClock.uptimeMillis() - since
+              val w = width.toFloat(); val h = height.toFloat()
+              val k = minOf(1f, t / 500f)
+              val cy = when (mode) { 1 -> h * 0.4f; 2 -> h * 0.4f * (1 - k); else -> 0f }
+              for (i in 0..3) {
+                var f = ((t % 1600) / 1600f + i / 4f) % 1f
+                if (mode == 2 || mode == 3) f = 1 - f
+                paint.strokeWidth = 8f; paint.color = 0xFF8F75FF.toInt(); paint.alpha = ((1 - f) * 150).toInt()
+                cv.drawCircle(w / 2, cy, f * w * 0.85f, paint)
+              }
+              if (mode >= 3) for (i in 0 until 70) {
+                val a = Math.PI * (i + 0.5) / 70
+                var f = (t / 520f + i * 0.37f) % 1f
+                if (mode == 3) f = 1 - f
+                val near = f * h * 1.1f; val far = near + h * 0.16f * (0.3f + f)
+                val x = Math.cos(a).toFloat(); val y = Math.sin(a).toFloat()
+                paint.strokeWidth = 3f + 6f * f
+                paint.color = if (i % 3 == 0) Color.WHITE else 0xFF7DE3FF.toInt()
+                paint.alpha = (60 + 180 * f).toInt()
+                cv.drawLine(w / 2 + x * near, y * near, w / 2 + x * far, y * far, paint)
               }
               postInvalidateOnAnimation()
             }
@@ -158,6 +177,8 @@ jobs:
             private lateinit var picture: ImageView
             private lateinit var label: TextView
             private lateinit var input: EditText
+            private lateinit var rings: Rings
+            private var reveal: (() -> Unit)? = null
             private var file: Uri? = null
             private var sending = false
             private var busy = false
@@ -202,7 +223,9 @@ jobs:
               })
               box.addView(button("Clear", Color.TRANSPARENT) { clear() })
               val root = FrameLayout(this).apply { setBackgroundColor(0xFF120E24.toInt()) }
-              root.addView(Rings(this))
+              rings = Rings(this); root.addView(rings)
+              box.clipChildren = false; box.clipToPadding = false
+              card.cameraDistance = dp(8000).toFloat()
               root.addView(ScrollView(this).apply { addView(box) })
               setContentView(root)
               val p = mutableListOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
@@ -227,12 +250,12 @@ jobs:
 
             private fun disarm() {
               nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
-              TokenService.token = null; sending = false; busy = false; incoming = null; meta = null
+              TokenService.token = null; sending = false; busy = false; incoming = null; meta = null; reveal = null
               reader()
             }
 
             private fun clear() {
-              disarm(); file = null; input.setText("")
+              disarm(); rings.go(0); file = null; input.setText("")
               show(null, "Hold phones together to receive")
               say("Ready")
             }
@@ -279,10 +302,16 @@ jobs:
               disarm(); sending = true
               val t = java.util.UUID.randomUUID().toString().take(8)
               TokenService.token = t
+              rings.go(1)
               reader()
               nearby.startAdvertising(t, id, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
                 .addOnSuccessListener { say("Tap phones to send") }
                 .addOnFailureListener { say("Error: ${it.message}") }
+            }
+
+            private fun retry() {
+              if (sending) arm() else { disarm(); rings.go(0) }
+              say("That didn't connect. Tap again")
             }
 
             private fun onTap(tag: Tag) {
@@ -295,7 +324,9 @@ jobs:
                 iso.close()
                 if (res.size != 10 || res[8] != 0x90.toByte()) return say("Press Ready to send on the other phone")
                 busy = true
-                runOnUiThread { card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); find(String(res, 0, 8)) }
+                runOnUiThread { card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); find(String(res, 0, 8))
+                  card.postDelayed({ if (busy && meta == null && incoming == null && reveal == null) retry() }, 30000)
+                }
               } catch (e: Exception) { say("Tap again and hold still") }
             }
 
@@ -305,7 +336,7 @@ jobs:
                 override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
                   if (info.endpointName != t) return
                   nearby.stopDiscovery()
-                  nearby.requestConnection("receiver", e, connection).addOnFailureListener { say("Error: ${it.message}. Press Clear") }
+                  nearby.requestConnection("receiver", e, connection).addOnFailureListener { retry() }
                 }
                 override fun onEndpointLost(e: String) {}
               }, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
@@ -315,9 +346,10 @@ jobs:
             private val connection = object : ConnectionLifecycleCallback() {
               override fun onConnectionInitiated(e: String, i: ConnectionInfo) { nearby.acceptConnection(e, payloads) }
               override fun onConnectionResult(e: String, r: ConnectionResolution) {
-                if (!r.status.isSuccess) return say("Connection failed. Press Clear")
+                if (!r.status.isSuccess) return retry()
                 if (!sending) return say("Receiving…")
                 say("Sending…")
+                rings.go(2)
                 card.animate().scaleX(1.05f).scaleY(1.05f).setDuration(250).start()
                 val u = file
                 val m = JSONObject().put("text", input.text.toString()).put("hasFile", u != null)
@@ -325,7 +357,7 @@ jobs:
                 nearby.sendPayload(e, Payload.fromBytes(m.toString().toByteArray()))
                 if (u != null) nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(u, "r")!!))
               }
-              override fun onDisconnected(e: String) { val last = status.text.toString(); disarm(); say(last) }
+              override fun onDisconnected(e: String) { val last = status.text.toString(); if (sending) rings.go(0); disarm(); say(last) }
             }
 
             private val payloads = object : PayloadCallback() {
@@ -335,19 +367,17 @@ jobs:
                 val s = String(p.asBytes()!!)
                 if (sending) {
                   if (s != "ok") return
-                  say("Sent!")
-                  card.animate().translationY(-card.rootView.height.toFloat()).scaleX(0.4f).scaleY(1.5f)
-                    .rotationX(35f).alpha(0f).setDuration(650).withEndAction {
-                      file = null; input.setText(""); show(null, "Sent ✓")
-                      nearby.disconnectFromEndpoint(e); disarm()
-                    }.start()
+                  nearby.sendPayload(e, Payload.fromBytes("go".toByteArray()))
+                  card.postDelayed({ warpOut(e) }, 80)
+                } else if (s == "go") {
+                  reveal?.invoke(); reveal = null
                 } else {
                   meta = JSONObject(s)
                   if (!meta!!.getBoolean("hasFile")) arrive(e, null)
                 }
               }
               override fun onPayloadTransferUpdate(e: String, u: PayloadTransferUpdate) {
-                if (u.status == PayloadTransferUpdate.Status.FAILURE) return say("Transfer failed. Press Clear")
+                if (u.status == PayloadTransferUpdate.Status.FAILURE) return retry()
                 if (u.status != PayloadTransferUpdate.Status.SUCCESS || sending) return
                 val p = incoming ?: return
                 val m = meta ?: return
@@ -374,14 +404,35 @@ jobs:
               val image = if (saved != null && m.getString("mime").startsWith("image/")) saved else null
               var words = m.getString("text")
               if (saved != null && image == null) words = m.getString("name") + "\n" + words
-              show(image, words.trim())
-              say(if (saved != null) "Saved to Downloads" else "Message received")
-              card.translationY = -resources.displayMetrics.heightPixels.toFloat()
-              card.scaleX = 0.4f; card.scaleY = 1.5f; card.alpha = 0f
-              card.animate().translationY(0f).scaleX(1f).scaleY(1f).alpha(1f).setStartDelay(450).setDuration(800)
-                .setInterpolator(android.view.animation.OvershootInterpolator(1f)).withEndAction {
-                  card.animate().setStartDelay(0).setInterpolator(null)
+              val text = words.trim()
+              reveal = { warpIn(image, text, saved != null) }
+            }
+
+            private fun warpOut(e: String) {
+              say("Sent!")
+              rings.go(3)
+              card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+              card.animate().translationY(-card.bottom.toFloat()).scaleX(0.12f).scaleY(2.4f).rotationX(50f)
+                .setDuration(2600).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                .withEndAction {
+                  rings.go(0); file = null; input.setText(""); show(null, "Sent ✓")
+                  nearby.disconnectFromEndpoint(e); disarm()
                 }.start()
+            }
+
+            private fun warpIn(image: Uri?, words: String, saved: Boolean) {
+              show(image, words)
+              card.alpha = 0f
+              card.post {
+                rings.go(4)
+                card.translationY = -card.bottom.toFloat()
+                card.scaleX = 0.12f; card.scaleY = 2.4f; card.rotationX = 50f; card.alpha = 1f
+                card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                card.animate().translationY(0f).scaleX(1f).scaleY(1f).rotationX(0f)
+                  .setDuration(2600).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                  .withEndAction { rings.go(0); say(if (saved) "Saved to Downloads" else "Message received") }
+                  .start()
+              }
             }
           }
           EOF
