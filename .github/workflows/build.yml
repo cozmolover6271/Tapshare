@@ -366,9 +366,9 @@ jobs:
                 .addOnFailureListener { say("Error: ${it.message}") }
             }
 
-            private fun retry() {
+            private fun retry(why: String = "timed out") {
               if (sending) arm() else { disarm(); rings.go(0) }
-              say("That didn't connect. Tap again")
+              say("Didn't connect: $why. Tap again")
             }
 
             private fun onTap(tag: Tag) {
@@ -388,12 +388,13 @@ jobs:
             }
 
             private fun find(t: String) {
-              say("Connecting…")
+              say("Step 1: searching for the other phone")
               nearby.startDiscovery(id, object : EndpointDiscoveryCallback() {
                 override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
                   if (info.endpointName != t) return
+                  say("Step 2: found the other phone, asking to connect")
                   nearby.stopDiscovery()
-                  nearby.requestConnection("receiver", e, connection).addOnFailureListener { retry() }
+                  nearby.requestConnection("receiver", e, connection).addOnFailureListener { retry("request ${it.message}") }
                 }
                 override fun onEndpointLost(e: String) {}
               }, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
@@ -401,9 +402,12 @@ jobs:
             }
 
             private val connection = object : ConnectionLifecycleCallback() {
-              override fun onConnectionInitiated(e: String, i: ConnectionInfo) { nearby.acceptConnection(e, payloads) }
+              override fun onConnectionInitiated(e: String, i: ConnectionInfo) {
+                say("Step 3: accepting connection")
+                nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept ${it.message}") }
+              }
               override fun onConnectionResult(e: String, r: ConnectionResolution) {
-                if (!r.status.isSuccess) return retry()
+                if (!r.status.isSuccess) return retry("result ${r.status.statusCode} ${r.status.statusMessage}")
                 if (!sending) return say("Receiving…")
                 say("Sending…")
                 rings.go(2)
@@ -434,7 +438,7 @@ jobs:
                 }
               }
               override fun onPayloadTransferUpdate(e: String, u: PayloadTransferUpdate) {
-                if (u.status == PayloadTransferUpdate.Status.FAILURE) return retry()
+                if (u.status == PayloadTransferUpdate.Status.FAILURE) return retry("transfer failed")
                 if (u.status != PayloadTransferUpdate.Status.SUCCESS || sending) return
                 val p = incoming ?: return
                 val m = meta ?: return
