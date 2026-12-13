@@ -310,7 +310,6 @@ jobs:
             private fun reader() {
               if (!resumed) return
               if (TokenService.token != null) nfc?.disableReaderMode(this)
-              else scan()
             }
 
             private fun say(s: String) = runOnUiThread { status.text = s }
@@ -359,8 +358,7 @@ jobs:
               if (i.action == NfcAdapter.ACTION_NDEF_DISCOVERED) {
               val t = i.data?.lastPathSegment ?: return
               if (busy) return
-              if (sending) disarm()
-              file = null; input.setText(""); rings.go(0); show(null, "Receiving…")
+              clear(); show(null, "Receiving…")
               busy = true; if (cold) openFromRipple() else ripple(); find(t)
               val n = attempt
               card.postDelayed({ if (n == attempt && busy && meta == null && incoming == null && reveal == null) retry() }, 12000)
@@ -396,8 +394,8 @@ jobs:
             private fun find(t: String) {
               say("Step 1: searching for the other phone")
               wanted = t
-              val known = found[t]
-              if (known != null) connect(known) else scan()
+              nearby.stopDiscovery(); scanning = false; found.clear()
+              card.postDelayed({ if (wanted == t) scan() }, 350)
             }
 
             private fun connect(e: String) {
@@ -421,9 +419,11 @@ jobs:
             }
 
             private var wave: android.animation.ValueAnimator? = null
+            private var lastRipple = 0L
 
             private fun ripple() {
-              if (wave?.isRunning == true) return
+              if (wave?.isRunning == true || SystemClock.uptimeMillis() - lastRipple < 6000) return
+              lastRipple = SystemClock.uptimeMillis()
               card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
               if (Build.VERSION.SDK_INT < 33 || root.width == 0) return
               val shader = RuntimeShader("""
@@ -433,18 +433,17 @@ jobs:
                   float d = length(delta);
                   float big = max(res.x, res.y);
                   float x = d - t * big * 1.34;
-                  float wd = big * 0.085;
-                  float env = exp(-(x * x) / (2.0 * wd * wd)) * (1.0 - 0.5 * t);
+                  float wd = big * 0.12;
+                  float env = exp(-(x * x) / (2.0 * wd * wd)) * (1.0 - 0.6 * t);
                   float2 dir = delta / max(d, 0.001);
-                  float2 side = float2(-dir.y, dir.x);
-                  float push = (sin(x * 0.042) + 0.42 * sin(x * 0.021 - 1.15)) * env * amp;
-                  float shear = sin(x * 0.031 + 0.7) * env * amp * 0.3;
-                  return img.eval(p + dir * push + side * shear);
+                  half4 c = img.eval(p - dir * env * amp);
+                  c.rgb += half3(0.16, 0.14, 0.24) * env * c.a;
+                  return c;
                 }""")
               shader.setFloatUniform("res", root.width.toFloat(), root.height.toFloat())
-              shader.setFloatUniform("amp", 54f * resources.displayMetrics.density)
+              shader.setFloatUniform("amp", 70f * resources.displayMetrics.density)
               wave = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 2200
+                duration = 3000
                 interpolator = android.view.animation.LinearInterpolator()
                 addUpdateListener {
                   shader.setFloatUniform("t", it.animatedValue as Float)
