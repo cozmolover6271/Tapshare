@@ -65,6 +65,11 @@ jobs:
                   <data android:mimeType="*/*"/>
                 </intent-filter>
                 <intent-filter>
+                  <action android:name="android.nfc.action.NDEF_DISCOVERED"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:scheme="tapshare"/>
+                </intent-filter>
+                <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
@@ -87,22 +92,55 @@ jobs:
               android:description="@string/nfc" android:requireDeviceUnlock="false">
             <aid-group android:category="other" android:description="@string/nfc">
               <aid-filter android:name="F0544150534852"/>
+              <aid-filter android:name="D2760000850101"/>
             </aid-group>
           </host-apdu-service>
           EOF
 
           cat > app/src/main/java/com/tapdrop/TokenService.kt <<'EOF'
           package com.tapdrop
+          import android.nfc.NdefMessage
+          import android.nfc.NdefRecord
           import android.nfc.cardemulation.HostApduService
           import android.os.Bundle
 
           class TokenService : HostApduService() {
             companion object { @Volatile var token: String? = null }
+            private var tagMode = false
+            private var selected = ByteArray(0)
+            private val ok = byteArrayOf(0x90.toByte(), 0x00)
+            private val no = byteArrayOf(0x6A, 0x82.toByte())
+            private fun bytes(vararg v: Int) = ByteArray(v.size) { v[it].toByte() }
+
             override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray {
-              val t = token ?: return byteArrayOf(0x6A, 0x82.toByte())
-              return t.toByteArray() + byteArrayOf(0x90.toByte(), 0x00)
+              val t = token ?: return no
+              if (apdu.size < 5) return no
+              val ins = apdu[1].toInt() and 0xFF
+              if (ins == 0xA4 && apdu[2].toInt() == 4) {
+                tagMode = apdu[5] == 0xD2.toByte()
+                return if (tagMode) ok else t.toByteArray() + ok
+              }
+              if (!tagMode) return no
+              if (ins == 0xA4 && apdu.size >= 7) {
+                val msg = NdefMessage(arrayOf(NdefRecord.createUri("tapshare://t/$t"),
+                  NdefRecord.createApplicationRecord("com.tapdrop"))).toByteArray()
+                selected = when (apdu[6].toInt()) {
+                  0x03 -> bytes(0, 15, 0x20, 0, 0xFF, 0, 0xFF, 4, 6, 0xE1, 4, 4, 0, 0, 0xFF)
+                  0x04 -> bytes(msg.size shr 8, msg.size and 0xFF) + msg
+                  else -> return no
+                }
+                return ok
+              }
+              if (ins == 0xB0) {
+                val from = ((apdu[2].toInt() and 0xFF) shl 8) or (apdu[3].toInt() and 0xFF)
+                if (from > selected.size) return no
+                var n = apdu[4].toInt() and 0xFF
+                if (n == 0) n = 256
+                return selected.copyOfRange(from, minOf(selected.size, from + n)) + ok
+              }
+              return no
             }
-            override fun onDeactivated(reason: Int) {}
+            override fun onDeactivated(reason: Int) { tagMode = false }
           }
           EOF
 
@@ -300,7 +338,14 @@ jobs:
 
             @Suppress("DEPRECATION")
             private fun shared(i: Intent) {
-              if (i.action != Intent.ACTION_SEND) return
+              if (i.action == NfcAdapter.ACTION_NDEF_DISCOVERED) {
+              val t = i.data?.lastPathSegment ?: return
+              if (busy) return
+              clear(); busy = true; find(t)
+              card.postDelayed({ if (busy && meta == null && incoming == null && reveal == null) retry() }, 30000)
+              return
+            }
+            if (i.action != Intent.ACTION_SEND) return
               val words = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.take(5000)
               val u = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
               clear()
