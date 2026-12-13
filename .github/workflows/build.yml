@@ -215,11 +215,23 @@ jobs:
                 filters = arrayOf(InputFilter.LengthFilter(5000)); maxLines = 4
               }
               box.addView(input)
+              val confirm = button("Confirm", 0xFF6C4DFF.toInt()) {
+                (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                  .hideSoftInputFromWindow(input.windowToken, 0)
+                input.clearFocus()
+                arm()
+              }
+              confirm.visibility = View.GONE
+              box.addView(confirm)
+              input.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {
+                  confirm.visibility = if (t.isNullOrBlank()) View.GONE else View.VISIBLE
+                }
+                override fun afterTextChanged(t: android.text.Editable?) {}
+              })
               box.addView(button("Choose photo or file", 0xFF3A315F.toInt()) {
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 1)
-              })
-              box.addView(button("Ready to send", 0xFF6C4DFF.toInt()) {
-                if (file == null && input.text.isBlank()) say("Type a message or choose a file first") else arm()
               })
               box.addView(button("Clear", Color.TRANSPARENT) { clear() })
               val root = FrameLayout(this).apply { setBackgroundColor(0xFF120E24.toInt()) }
@@ -322,7 +334,7 @@ jobs:
                 val aid = byteArrayOf(0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52)
                 val res = iso.transceive(byteArrayOf(0, 0xA4.toByte(), 4, 0, 7) + aid + byteArrayOf(0))
                 iso.close()
-                if (res.size != 10 || res[8] != 0x90.toByte()) return say("Press Ready to send on the other phone")
+                if (res.size != 10 || res[8] != 0x90.toByte()) return say("Press Confirm on the other phone")
                 busy = true
                 runOnUiThread { card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); find(String(res, 0, 8))
                   card.postDelayed({ if (busy && meta == null && incoming == null && reveal == null) retry() }, 30000)
