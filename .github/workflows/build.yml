@@ -290,7 +290,7 @@ jobs:
               box.clipChildren = false; box.clipToPadding = false
               card.cameraDistance = dp(8000).toFloat()
               root.addView(ScrollView(this).apply { addView(box) })
-              root.addView(TextView(this).apply { text = "v${{ github.run_number }}"; textSize = 12f; setTextColor(0xFF8882A8.toInt()); setPadding(dp(14), 0, 0, dp(10)) },
+              root.addView(TextView(this).apply { text = "vBUILDNUM"; textSize = 12f; setTextColor(0xFF8882A8.toInt()); setPadding(dp(14), 0, 0, dp(10)) },
                 FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
               setContentView(root)
               val p = mutableListOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
@@ -567,6 +567,7 @@ jobs:
             }
           }
           EOF
+      - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
         env:
