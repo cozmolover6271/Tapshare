@@ -10,6 +10,11 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
+      - name: Keep the same signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: tapshare-debug-keystore
       - name: Create project
         run: |
           mkdir -p app/src/main/res/drawable app/src/main/java/com/tapdrop app/src/main/res/xml app/src/main/res/values
@@ -27,7 +32,7 @@ jobs:
           }
           EOF
 
-          echo 'android.useAndroidX=true' > gradle.properties
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8\n' > gradle.properties
 
           cat > app/build.gradle <<'EOF'
           plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
@@ -53,14 +58,20 @@ jobs:
             <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
             <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
             <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
             <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"/>
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
             <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
             <uses-feature android:name="android.hardware.nfc.hce" android:required="true"/>
             <application android:label="TapShare" android:icon="@drawable/icon"
               android:theme="@style/T">
               <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:launchMode="singleTask"
-                  android:windowSoftInputMode="adjustResize">
+                  android:windowSoftInputMode="adjustResize"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
                 <intent-filter>
                   <action android:name="android.intent.action.SEND"/>
                   <category android:name="android.intent.category.DEFAULT"/>
@@ -76,6 +87,8 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <service android:name=".FlowService" android:exported="false"
+                  android:foregroundServiceType="connectedDevice"/>
               <service android:name=".TokenService" android:exported="true"
                   android:permission="android.permission.BIND_NFC_SERVICE">
                 <intent-filter><action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE"/></intent-filter>
@@ -154,6 +167,59 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/tapdrop/FlowService.kt <<'EOF'
+          package com.tapdrop
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.net.wifi.WifiManager
+          import android.os.IBinder
+          import android.os.PowerManager
+
+          // Keeps the process alive and the radios awake while Flow mode is open,
+          // so Android doesn't kill the connection when the app is in the background.
+          class FlowService : Service() {
+            private var cpu: PowerManager.WakeLock? = null
+            private var wifi: WifiManager.WifiLock? = null
+
+            override fun onBind(i: Intent?): IBinder? = null
+
+            override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+              val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+              manager.createNotificationChannel(NotificationChannel("flow", "Flow mode connection", NotificationManager.IMPORTANCE_LOW))
+              val open = PendingIntent.getActivity(this, 0,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE)
+              val note = Notification.Builder(this, "flow").setSmallIcon(R.drawable.icon)
+                .setContentTitle("TapShare Flow mode").setContentText("Keeping your phones connected")
+                .setContentIntent(open).setOngoing(true).build()
+              try {
+                startForeground(2, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+              } catch (e: Exception) {
+                stopSelf(); return START_NOT_STICKY
+              }
+              if (cpu == null) try {
+                cpu = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tapshare:flow")
+                  .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
+              } catch (e: Exception) {}
+              if (wifi == null) try {
+                wifi = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+                  .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "tapshare:flow")
+                  .apply { setReferenceCounted(false); acquire() }
+              } catch (e: Exception) {}
+              return START_NOT_STICKY
+            }
+
+            override fun onTaskRemoved(rootIntent: Intent?) { stopSelf() }
+
+            override fun onDestroy() {
+              try { cpu?.let { if (it.isHeld) it.release() } } catch (e: Exception) {}
+              try { wifi?.let { if (it.isHeld) it.release() } } catch (e: Exception) {}
+              super.onDestroy()
+            }
+          }
+          EOF
+
           cat > app/src/main/res/drawable/icon.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
@@ -225,8 +291,17 @@ jobs:
 
           class MainActivity : Activity() {
             private val id = "com.tapdrop"
+            private val channel = "com.tapdrop.air"
             private val nearby by lazy { Nearby.getConnectionsClient(this) }
             private val nfc by lazy { NfcAdapter.getDefaultAdapter(this) }
+            private val prefs by lazy { getSharedPreferences("tapshare", MODE_PRIVATE) }
+            // Unique per install, so two phones of the same model never look identical to each other.
+            private val me by lazy {
+              val saved = prefs.getString("uid", null)
+                ?: java.util.UUID.randomUUID().toString().take(4).also { prefs.edit().putString("uid", it).apply() }
+              Build.MODEL + "#" + saved
+            }
+            private val handler = Handler(Looper.getMainLooper())
             private lateinit var status: TextView
             private lateinit var card: LinearLayout
             private lateinit var picture: ImageView
@@ -243,6 +318,15 @@ jobs:
             private var open: Intent? = null
             private var wireless = false
             private var peer: String? = null
+            private var lastName: String? = null
+            private var redial: String? = null
+            private val air = LinkedHashMap<String, String>()
+            private val names = HashMap<String, String>()
+            private var connectingAt = 0L
+            private var lastSeen = 0L
+            private var tick = 0
+            private lateinit var flow: LinearLayout
+            private lateinit var peers: LinearLayout
             private lateinit var devices: LinearLayout
             private lateinit var tapTab: Button
             private lateinit var airTab: Button
@@ -254,6 +338,8 @@ jobs:
 
             private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
             private fun round(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(24).toFloat() }
+            private fun pretty(n: String?) = n?.substringBefore('#') ?: "phone"
+            private fun connecting() = connectingAt != 0L && SystemClock.uptimeMillis() - connectingAt < 20000
             private fun button(t: String, c: Int, click: () -> Unit) = Button(this).apply {
               text = t; isAllCaps = false; textSize = 17f; setTextColor(Color.WHITE); background = round(c)
               setOnClickListener { click() }
@@ -263,12 +349,25 @@ jobs:
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
               TokenService.token = null
+              lastName = prefs.getString("last", null)
               val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(24)) }
               box.addView(TextView(this).apply { text = "TapShare"; textSize = 34f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
               status = TextView(this).apply { textSize = 16f; setTextColor(0xFFBBB5D6.toInt()) }
               box.addView(status)
               devices = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
               box.addView(devices)
+              flow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+              flow.addView(TextView(this).apply {
+                text = "Connect to a phone once, then keep sharing. Open Flow mode on both phones, tap the other phone below and accept on it. After that, swipe up on the box to send as often as you like. The link stays alive and reconnects by itself."
+                textSize = 14f; setTextColor(0xFFBBB5D6.toInt()); setPadding(0, dp(4), 0, dp(12))
+              })
+              peers = LinearLayout(this)
+              flow.addView(HorizontalScrollView(this).apply { addView(peers) })
+              flow.addView(button("Reconnect", 0xFF3A315F.toInt()) {
+                val name = lastName
+                startWireless(); redial = name
+              })
+              box.addView(flow, 1)
               card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 background = round(0xFF251F42.toInt()); setPadding(dp(16), dp(16), dp(16), dp(16)); elevation = dp(8).toFloat()
@@ -321,7 +420,7 @@ jobs:
               root.addView(ScrollView(this).apply { addView(box) }, FrameLayout.LayoutParams(-1, -1).apply { bottomMargin = dp(76) })
               val bar = LinearLayout(this).apply { setBackgroundColor(0xFF1B1633.toInt()); setPadding(dp(8), 0, dp(8), dp(10)) }
               tapTab = button("Tap to share", 0xFF6C4DFF.toInt()) { setTab(false) }
-              airTab = button("Wireless", Color.TRANSPARENT) { setTab(true) }
+              airTab = button("Flow mode", Color.TRANSPARENT) { setTab(true) }
               for (b2 in listOf(tapTab, airTab)) bar.addView(b2, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(4), dp(8), dp(4), 0) })
               root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
               root.addView(TextView(this).apply { text = "vBUILDNUM"; textSize = 12f; setTextColor(0xFF8882A8.toInt()); setPadding(dp(14), 0, 0, dp(78)) },
@@ -337,10 +436,29 @@ jobs:
             }
 
             override fun onNewIntent(i: Intent) { super.onNewIntent(i); shared(i, false) }
-            override fun onResume() { super.onResume(); resumed = true; TokenService.onTapped = { runOnUiThread { if (sending) ripple() } }; reader() }
+            override fun onResume() {
+              super.onResume(); resumed = true
+              TokenService.onTapped = { runOnUiThread { if (sending) ripple() } }
+              reader()
+              if (wireless) lastSeen = SystemClock.uptimeMillis()
+            }
             override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
               reader()
+              if (wireless && peer == null && !connecting()) startWireless()
               if (intent.action == Intent.ACTION_MAIN) setup()
+            }
+
+            // Back minimises instead of closing while Flow mode is open, so the link survives.
+            @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+            override fun onBackPressed() { if (wireless) moveTaskToBack(true) else super.onBackPressed() }
+
+            override fun onDestroy() {
+              super.onDestroy()
+              handler.removeCallbacksAndMessages(null)
+              if (isFinishing) {
+                nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
+                stopService(Intent(this, FlowService::class.java))
+              }
             }
 
             @android.annotation.SuppressLint("BatteryLife", "MissingPermission")
@@ -381,6 +499,12 @@ jobs:
 
             private fun say(s: String) = runOnUiThread { status.text = s }
 
+            private fun problem(e: Exception) {
+              val m = e.message ?: ""
+              if (m.contains("8001") || m.contains("8002")) return
+              say("Error: $m")
+            }
+
             private fun disarm() {
               nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
               nearby.stopDiscovery(); scanning = false; found.clear(); wanted = null
@@ -413,9 +537,11 @@ jobs:
               .setDataAndType(u, contentResolver.getType(u) ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
             private fun fileName(u: Uri): String {
-              contentResolver.query(u, null, null, null, null)?.use {
-                if (it.moveToFirst()) return it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
-              }
+              try {
+                contentResolver.query(u, null, null, null, null)?.use {
+                  if (it.moveToFirst()) return it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+                }
+              } catch (e: Exception) {}
               return "file"
             }
 
@@ -430,17 +556,18 @@ jobs:
             @Suppress("DEPRECATION")
             private fun shared(i: Intent, cold: Boolean) {
               if (i.action == NfcAdapter.ACTION_NDEF_DISCOVERED) {
-              setTab(false)
-              val t = i.data?.lastPathSegment ?: return
-              if (busy) return
-              clear(); show(null, "Receiving…")
-              busy = true; if (cold) openFromRipple() else ripple(); find(t)
-              val n = attempt
-              card.postDelayed({ if (n == attempt && busy && meta == null && incoming == null && reveal == null) retry() }, 12000)
-              return
-            }
-            if (i.action != Intent.ACTION_SEND) return
-              setTab(false)
+                setTab(false)
+                val t = i.data?.lastPathSegment ?: return
+                if (busy) return
+                clear(); show(null, "Receiving…")
+                busy = true; if (cold) openFromRipple() else ripple(); find(t)
+                val n = attempt
+                card.postDelayed({ if (n == attempt && busy && meta == null && incoming == null && reveal == null) retry() }, 12000)
+                return
+              }
+              if (i.action != Intent.ACTION_SEND) return
+              // Sharing from another app keeps an open Flow mode link instead of dropping it.
+              if (!(wireless && peer != null)) setTab(false)
               val words = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.take(5000)
               val u = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
               clear()
@@ -465,7 +592,14 @@ jobs:
             }
 
             private fun retry(why: String = "timed out") {
-              if (wireless) { startWireless(); say("Didn't connect: $why. Try again"); return }
+              if (wireless) {
+                // In Flow mode a failed transfer must not drop the link to the other phone.
+                connectingAt = 0L; sending = false; incoming = null; meta = null; reveal = null
+                rings.go(0); card.animate().scaleX(1f).scaleY(1f).setDuration(200).start()
+                say(if (peer != null) "Failed: $why. Try sending again" else "Didn't connect: $why. Retrying…")
+                if (peer == null) handler.postDelayed({ if (wireless && peer == null && !connecting()) startWireless() }, 3000)
+                return
+              }
               if (sending) arm() else { disarm(); rings.go(0) }
               say("Didn't connect: $why. Tap again")
             }
@@ -557,10 +691,12 @@ jobs:
               if (chosen == null) show(null, words) else label.text = listOf(fileName(chosen), words).filter { it.isNotBlank() }.joinToString("\n")
               card.animate().scaleX(1.05f).scaleY(1.05f).setDuration(250).start()
               val u = file
-              val m = JSONObject().put("text", input.text.toString()).put("hasFile", u != null)
-              if (u != null) m.put("name", fileName(u)).put("mime", contentResolver.getType(u) ?: "application/octet-stream")
-              nearby.sendPayload(e, Payload.fromBytes(m.toString().toByteArray()))
-              if (u != null) nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(u, "r")!!))
+              try {
+                val m = JSONObject().put("text", input.text.toString()).put("hasFile", u != null)
+                if (u != null) m.put("name", fileName(u)).put("mime", contentResolver.getType(u) ?: "application/octet-stream")
+                nearby.sendPayload(e, Payload.fromBytes(m.toString().toByteArray()))
+                if (u != null) nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(u, "r")!!))
+              } catch (x: Exception) { retry("couldn't read the file") }
             }
 
             private fun swipeSend() {
@@ -573,78 +709,189 @@ jobs:
 
             private fun setTab(w: Boolean) {
               if (w == wireless) return
-              disarm(); wireless = w; peer = null; devices.removeAllViews(); rings.go(0)
+              disarm(); wireless = w; peer = null; connectingAt = 0L; devices.removeAllViews(); rings.go(0)
               tapTab.background = round(if (w) Color.TRANSPARENT else 0xFF6C4DFF.toInt())
               airTab.background = round(if (w) 0xFF6C4DFF.toInt() else Color.TRANSPARENT)
+              flow.visibility = if (w) View.VISIBLE else View.GONE
+              handler.removeCallbacks(watchdog)
+              val svc = Intent(this, FlowService::class.java)
+              if (w) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                lastSeen = SystemClock.uptimeMillis(); tick = 0
+                try { startForegroundService(svc) } catch (e: Exception) {}
+                handler.postDelayed(watchdog, 5000)
+              } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                stopService(svc)
+              }
               clear()
               if (w) startWireless() else say("Ready")
+              val hit = if (w) airTab else tapTab
+              hit.scaleX = 0.85f; hit.scaleY = 0.85f
+              hit.animate().scaleX(1f).scaleY(1f).setDuration(400)
+                .setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+              val page = root.getChildAt(1)
+              page.translationX = (if (w) 1f else -1f) * root.width; page.alpha = 0f
+              page.animate().translationX(0f).alpha(1f).setDuration(380)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
             }
 
+            // Flow mode: both phones advertise and discover at once, so either one can start the link.
             private fun startWireless() {
               nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
-              peer = null; sending = false; incoming = null; meta = null; reveal = null
-              devices.removeAllViews(); rings.go(0)
-              say("Looking for phones. Open Wireless on both")
-              val air = "com.tapdrop.air"
-              nearby.startAdvertising(Build.MODEL, air, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
-                .addOnFailureListener { say("Error: ${it.message}") }
-              nearby.startDiscovery(air, object : EndpointDiscoveryCallback() {
-                override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
-                  if (!wireless || peer != null) return
-                  val row = button("Connect to ${info.endpointName}", 0xFF3A315F.toInt()) {
-                    nearby.requestConnection(Build.MODEL, e, connection).addOnFailureListener { say("Error: ${it.message}") }
+              peer = null; sending = false; incoming = null; meta = null; reveal = null; redial = null; connectingAt = 0L
+              devices.removeAllViews(); air.clear(); names.clear(); showPeers(); rings.go(0)
+              say(if (lastName != null) "Looking for ${pretty(lastName)}…" else "Looking for phones. Open Flow mode on both")
+              broadcast()
+            }
+
+            private fun broadcast() {
+              nearby.stopAdvertising(); nearby.stopDiscovery()
+              nearby.startAdvertising(me, channel, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+                .addOnFailureListener { problem(it) }
+              nearby.startDiscovery(channel, airFound, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+                .addOnFailureListener { problem(it) }
+            }
+
+            private val airFound = object : EndpointDiscoveryCallback() {
+              override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
+                if (!wireless) return
+                val n = info.endpointName
+                air.entries.removeAll { it.value == n && it.key != e }
+                air[e] = n; showPeers()
+                // Only the phone with the larger id redials instantly. The other one waits for the watchdog, so both don't dial at once.
+                if (peer == null && !connecting() && (n == redial || (n == lastName && me > n))) dial(e, false)
+              }
+              override fun onEndpointLost(e: String) { if (e != peer) { air.remove(e); showPeers() } }
+            }
+
+            // Runs every 5 seconds in Flow mode: keeps the link warm, detects dead links, and redials the last phone.
+            private val watchdog = object : Runnable {
+              override fun run() {
+                if (!wireless) return
+                val now = SystemClock.uptimeMillis()
+                val p = peer
+                if (p != null) {
+                  nearby.sendPayload(p, Payload.fromBytes("ping".toByteArray()))
+                  if (now - lastSeen > 40000) {
+                    val n = pretty(lastName)
+                    startWireless(); say("Link to $n was lost. Reconnecting…")
                   }
-                  row.tag = e
-                  devices.addView(row)
+                } else if (!connecting() && devices.childCount == 0) {
+                  tick++
+                  val n = lastName
+                  val e = air.entries.firstOrNull { it.value == n }?.key
+                  if (n != null && e != null && (me > n || tick % 2 == 0)) dial(e, false)
+                  else if (tick % 6 == 0) { air.clear(); showPeers(); broadcast() }
                 }
-                override fun onEndpointLost(e: String) { devices.findViewWithTag<View>(e)?.let { devices.removeView(it) } }
-              }, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
-                .addOnFailureListener { say("Error: ${it.message}") }
+                handler.postDelayed(this, 5000)
+              }
+            }
+
+            private fun dial(e: String, force: Boolean) {
+              if (e == peer || sending) return
+              if (!force && connecting()) return
+              if (force) { peer?.let { nearby.disconnectFromEndpoint(it) }; peer = null; showPeers() }
+              redial = null
+              connectingAt = SystemClock.uptimeMillis()
+              say("Connecting to ${pretty(air[e])}…")
+              nearby.requestConnection(me, e, connection).addOnFailureListener {
+                connectingAt = 0L
+                if (it.message?.contains("8003") != true) say("Couldn't connect: ${it.message}. Press Reconnect")
+              }
+            }
+
+            private fun showPeers() {
+              peers.removeAllViews()
+              for ((e, name) in air) {
+                val item = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                  setOnClickListener { dial(e, true) }
+                }
+                item.addView(TextView(this).apply {
+                  text = "📱"; textSize = 28f; gravity = Gravity.CENTER
+                  background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL; setColor(if (e == peer) 0xFF6C4DFF.toInt() else 0xFF3A315F.toInt())
+                  }
+                }, LinearLayout.LayoutParams(dp(68), dp(68)))
+                item.addView(TextView(this).apply {
+                  text = if (e == peer) "${pretty(name)} ✓" else pretty(name); textSize = 12f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                })
+                peers.addView(item, LinearLayout.LayoutParams(dp(96), -2))
+              }
             }
 
             private val connection = object : ConnectionLifecycleCallback() {
               override fun onConnectionInitiated(e: String, i: ConnectionInfo) {
-                if (wireless && i.isIncomingConnection) {
+                names[e] = i.endpointName
+                // A phone we already trust reconnects without another accept tap.
+                if (wireless && i.isIncomingConnection && i.endpointName != lastName) {
                   devices.removeAllViews()
-                  devices.addView(button("Accept ${i.endpointName} (code ${i.authenticationDigits})", 0xFF6C4DFF.toInt()) {
+                  devices.addView(button("Accept ${pretty(i.endpointName)} (code ${i.authenticationDigits})", 0xFF6C4DFF.toInt()) {
+                    devices.removeAllViews()
+                    connectingAt = SystemClock.uptimeMillis()
                     nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept ${it.message}") }
                   })
-                  devices.addView(button("Decline", 0xFF3A315F.toInt()) { nearby.rejectConnection(e); startWireless() })
+                  devices.addView(button("Decline", 0xFF3A315F.toInt()) { devices.removeAllViews(); nearby.rejectConnection(e); startWireless() })
                   return
                 }
-                say(if (wireless) "Waiting for the other phone to accept (code ${i.authenticationDigits})" else "Step 3: accepting connection")
+                connectingAt = SystemClock.uptimeMillis()
+                say(if (wireless) "Connecting to ${pretty(i.endpointName)}…" else "Step 3: accepting connection")
                 nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept ${it.message}") }
               }
               override fun onConnectionResult(e: String, r: ConnectionResolution) {
-                if (!r.status.isSuccess) return retry("result ${r.status.statusCode} ${r.status.statusMessage}")
+                connectingAt = 0L
+                if (!r.status.isSuccess) {
+                  if (wireless && r.status.statusCode == ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED) {
+                    // The other phone said no: stop redialing it.
+                    if (names[e] != null && names[e] == lastName) { lastName = null; prefs.edit().remove("last").apply() }
+                    say("${pretty(names[e])} declined the connection")
+                    return
+                  }
+                  return retry("result ${r.status.statusCode} ${r.status.statusMessage}")
+                }
                 if (wireless) {
-                  peer = e; nearby.stopDiscovery(); nearby.stopAdvertising(); devices.removeAllViews()
-                  return say("Connected. Swipe up on the box to send")
+                  peer?.let { if (it != e) nearby.disconnectFromEndpoint(it) }
+                  peer = e; lastSeen = SystemClock.uptimeMillis(); tick = 0
+                  names[e]?.let { lastName = it; prefs.edit().putString("last", it).apply() }
+                  devices.removeAllViews(); showPeers()
+                  return say("Connected to ${pretty(lastName)}. Swipe up on the box to send")
                 }
                 if (!sending) return say("Receiving…")
                 transmit(e)
               }
-              override fun onDisconnected(e: String) { if (wireless) { startWireless(); say("Disconnected. Looking again"); return }; val last = status.text.toString(); if (sending) rings.go(0); disarm(); say(last) }
+              override fun onDisconnected(e: String) {
+                if (wireless) {
+                  if (e == peer) { val n = pretty(lastName); startWireless(); say("Disconnected. Reconnecting to $n…") }
+                  return
+                }
+                val last = status.text.toString(); if (sending) rings.go(0); disarm(); say(last)
+              }
             }
 
             private val payloads = object : PayloadCallback() {
               override fun onPayloadReceived(e: String, p: Payload) {
-                if (p.type == Payload.Type.FILE) incoming = p
-                if (p.type != Payload.Type.BYTES) return
-                val s = String(p.asBytes()!!)
-                if (sending) {
-                  if (s != "ok") return
-                  TokenService.token = null
-                  nearby.sendPayload(e, Payload.fromBytes("go".toByteArray()))
-                  card.postDelayed({ warpOut(e) }, 80)
-                } else if (s == "go") {
-                  reveal?.invoke(); reveal = null
-                } else {
-                  meta = JSONObject(s)
-                  if (!meta!!.getBoolean("hasFile")) arrive(e, null)
-                }
+                lastSeen = SystemClock.uptimeMillis()
+                try {
+                  if (p.type == Payload.Type.FILE) incoming = p
+                  if (p.type != Payload.Type.BYTES) return
+                  val s = String(p.asBytes()!!)
+                  if (s == "ping") return
+                  if (sending) {
+                    if (s != "ok") return
+                    TokenService.token = null
+                    nearby.sendPayload(e, Payload.fromBytes("go".toByteArray()))
+                    card.postDelayed({ warpOut(e) }, 80)
+                  } else if (s == "go") {
+                    reveal?.invoke(); reveal = null
+                  } else {
+                    meta = JSONObject(s)
+                    if (!meta!!.getBoolean("hasFile")) arrive(e, null)
+                  }
+                } catch (x: Exception) { say("Receive error: ${x.message}") }
               }
               override fun onPayloadTransferUpdate(e: String, u: PayloadTransferUpdate) {
+                lastSeen = SystemClock.uptimeMillis()
                 if (u.status == PayloadTransferUpdate.Status.FAILURE) return retry("transfer failed")
                 if (u.status != PayloadTransferUpdate.Status.SUCCESS || sending) return
                 val p = incoming ?: return
@@ -689,9 +936,9 @@ jobs:
                   if (sent == null) show(null, "Sent ✓") else {
                     show(sent, fileName(sent) + "\nSent ✓ Tap to open"); open = viewer(sent)
                   }
-                    card.alpha = 0f
-                    card.animate().alpha(1f).setStartDelay(300).setDuration(500)
-                      .withEndAction { card.animate().setStartDelay(0) }.start()
+                  card.alpha = 0f
+                  card.animate().alpha(1f).setStartDelay(300).setDuration(500)
+                    .withEndAction { card.animate().setStartDelay(0) }.start()
                   if (wireless) sending = false else { nearby.disconnectFromEndpoint(e); disarm() }
                 }.start()
             }
