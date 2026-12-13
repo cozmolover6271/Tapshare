@@ -380,6 +380,7 @@ jobs:
               TokenService.token = t
               nearby.stopDiscovery(); scanning = false
               rings.go(1)
+              if (file == null) show(null, input.text.toString())
               reader()
               nearby.startAdvertising(t, id, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
                 .addOnSuccessListener { say("Tap phones to send") }
@@ -442,9 +443,13 @@ jobs:
                 }""")
               shader.setFloatUniform("res", root.width.toFloat(), root.height.toFloat())
               shader.setFloatUniform("amp", 70f * resources.displayMetrics.density)
+              val page = root.getChildAt(1)
+              page.scaleX = 0.94f; page.scaleY = 0.94f
+              page.animate().scaleX(1f).scaleY(1f).setDuration(800)
+                .setInterpolator(android.view.animation.OvershootInterpolator(3.5f)).start()
               wave = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 3000
-                interpolator = android.view.animation.LinearInterpolator()
+                duration = 1200
+                interpolator = android.view.animation.DecelerateInterpolator(1.2f)
                 addUpdateListener {
                   shader.setFloatUniform("t", it.animatedValue as Float)
                   root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"))
@@ -476,6 +481,9 @@ jobs:
                 if (!sending) return say("Receiving…")
                 say("Sending…")
                 rings.go(2)
+                val words = input.text.toString()
+                val chosen = file
+                if (chosen == null) show(null, words) else label.text = listOf(fileName(chosen), words).filter { it.isNotBlank() }.joinToString("\n")
                 card.animate().scaleX(1.05f).scaleY(1.05f).setDuration(250).start()
                 val u = file
                 val m = JSONObject().put("text", input.text.toString()).put("hasFile", u != null)
