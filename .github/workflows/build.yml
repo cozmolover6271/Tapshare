@@ -228,6 +228,7 @@ jobs:
             private val found = HashMap<String, String>()
             private var wanted: String? = null
             private var scanning = false
+            private var attempt = 0
             private var reveal: (() -> Unit)? = null
             private var file: Uri? = null
             private var sending = false
@@ -289,25 +290,27 @@ jobs:
               box.clipChildren = false; box.clipToPadding = false
               card.cameraDistance = dp(8000).toFloat()
               root.addView(ScrollView(this).apply { addView(box) })
+              root.addView(TextView(this).apply { text = "v${{ github.run_number }}"; textSize = 12f; setTextColor(0xFF8882A8.toInt()); setPadding(dp(14), 0, 0, dp(10)) },
+                FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
               setContentView(root)
               val p = mutableListOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
               if (Build.VERSION.SDK_INT >= 31) p += listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT)
               if (Build.VERSION.SDK_INT >= 33) p += NEARBY_WIFI_DEVICES
               requestPermissions(p.toTypedArray(), 2)
               clear()
-              shared(intent)
+              shared(intent, true)
             }
 
-            override fun onNewIntent(i: Intent) { super.onNewIntent(i); shared(i) }
+            override fun onNewIntent(i: Intent) { super.onNewIntent(i); shared(i, false) }
             override fun onResume() { super.onResume(); resumed = true; TokenService.onTapped = { runOnUiThread { if (sending) ripple() } }; reader() }
             override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) { reader() }
-            override fun onPause() { super.onPause(); resumed = false; TokenService.onTapped = null; nfc?.disableReaderMode(this); if (!busy) { nearby.stopDiscovery(); scanning = false; found.clear() } }
+            override fun onPause() { super.onPause(); resumed = false; TokenService.onTapped = null; nfc?.disableReaderMode(this)}
+            override fun onStop() { super.onStop(); if (!busy && !sending) { nearby.stopDiscovery(); scanning = false; found.clear() } }
 
             private fun reader() {
               if (!resumed) return
               if (TokenService.token != null) nfc?.disableReaderMode(this)
               else scan()
-              if (TokenService.token == null) nfc?.enableReaderMode(this, { onTap(it) }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
             }
 
             private fun say(s: String) = runOnUiThread { status.text = s }
@@ -315,7 +318,7 @@ jobs:
             private fun disarm() {
               nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
               nearby.stopDiscovery(); scanning = false; found.clear(); wanted = null
-              TokenService.token = null; sending = false; busy = false; incoming = null; meta = null; reveal = null
+              attempt++; TokenService.token = null; sending = false; busy = false; incoming = null; meta = null; reveal = null
               reader()
             }
 
@@ -326,7 +329,7 @@ jobs:
             }
 
             private fun show(image: Uri?, words: String) {
-              card.animate().cancel()
+              card.animate().cancel(); card.animate().setStartDelay(0)
               card.translationY = 0f; card.scaleX = 1f; card.scaleY = 1f; card.alpha = 1f; card.rotationX = 0f
               picture.setImageDrawable(null)
               if (image != null) try {
@@ -352,12 +355,15 @@ jobs:
             }
 
             @Suppress("DEPRECATION")
-            private fun shared(i: Intent) {
+            private fun shared(i: Intent, cold: Boolean) {
               if (i.action == NfcAdapter.ACTION_NDEF_DISCOVERED) {
               val t = i.data?.lastPathSegment ?: return
               if (busy) return
-              clear(); busy = true; openFromRipple(); find(t)
-              card.postDelayed({ if (busy && meta == null && incoming == null && reveal == null) retry() }, 30000)
+              if (sending) disarm()
+              file = null; input.setText(""); rings.go(0); show(null, "Receiving…")
+              busy = true; if (cold) openFromRipple() else ripple(); find(t)
+              val n = attempt
+              card.postDelayed({ if (n == attempt && busy && meta == null && incoming == null && reveal == null) retry() }, 12000)
               return
             }
             if (i.action != Intent.ACTION_SEND) return
@@ -385,24 +391,6 @@ jobs:
             private fun retry(why: String = "timed out") {
               if (sending) arm() else { disarm(); rings.go(0) }
               say("Didn't connect: $why. Tap again")
-            }
-
-            private fun onTap(tag: Tag) {
-              if (busy) return
-              try {
-                val iso = IsoDep.get(tag) ?: return
-                runOnUiThread { ripple() }
-                iso.connect()
-                iso.timeout = 1800
-                val aid = byteArrayOf(0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52)
-                val res = iso.transceive(byteArrayOf(0, 0xA4.toByte(), 4, 0, 7) + aid + byteArrayOf(0))
-                iso.close()
-                if (res.size != 10 || res[8] != 0x90.toByte()) return say("Press Confirm on the other phone")
-                busy = true
-                runOnUiThread { card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); find(String(res, 0, 8))
-                  card.postDelayed({ if (busy && meta == null && incoming == null && reveal == null) retry() }, 30000)
-                }
-              } catch (e: Exception) { say("Tap again and hold still") }
             }
 
             private fun find(t: String) {
@@ -506,6 +494,7 @@ jobs:
                 val s = String(p.asBytes()!!)
                 if (sending) {
                   if (s != "ok") return
+                  TokenService.token = null
                   nearby.sendPayload(e, Payload.fromBytes("go".toByteArray()))
                   card.postDelayed({ warpOut(e) }, 80)
                 } else if (s == "go") {
@@ -552,7 +541,7 @@ jobs:
               rings.go(3)
               card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
               card.animate().translationY(-(card.bottom + card.height).toFloat()).scaleX(0.12f).scaleY(2.4f).rotationX(50f)
-                .setDuration(2600).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                .setDuration(2000).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
                 .withEndAction {
                   rings.go(0); file = null; input.setText(""); show(null, "Sent ✓")
                     card.alpha = 0f
@@ -571,8 +560,8 @@ jobs:
                 card.scaleX = 0.12f; card.scaleY = 2.4f; card.rotationX = 50f; card.alpha = 1f
                 card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 card.animate().translationY(0f).scaleX(1f).scaleY(1f).rotationX(0f)
-                  .setDuration(2600).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
-                  .withEndAction { rings.go(0); say(if (saved) "Saved to Downloads" else "Message received") }
+                  .setDuration(2000).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                  .withEndAction { rings.go(0); disarm(); say(if (saved) "Saved to Downloads" else "Message received") }
                   .start()
               }
             }
