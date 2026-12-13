@@ -1,5 +1,7 @@
-name: Build TapDrop
+name: Build TapShare
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -10,7 +12,7 @@ jobs:
         with: { gradle-version: '8.7' }
       - name: Create project
         run: |
-          mkdir -p app/src/main/java/com/tapdrop app/src/main/res/xml app/src/main/res/values
+          mkdir -p app/src/main/res/drawable app/src/main/java/com/tapdrop app/src/main/res/xml app/src/main/res/values
 
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -53,8 +55,15 @@ jobs:
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
             <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
             <uses-feature android:name="android.hardware.nfc.hce" android:required="true"/>
-            <application android:label="TapDrop">
-              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+            <application android:label="TapShare" android:icon="@drawable/icon"
+              android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:launchMode="singleTask"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.SEND"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:mimeType="*/*"/>
+                </intent-filter>
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
@@ -70,7 +79,7 @@ jobs:
           EOF
 
           cat > app/src/main/res/values/strings.xml <<'EOF'
-          <resources><string name="nfc">TapDrop sharing</string></resources>
+          <resources><string name="nfc">TapShare sharing</string></resources>
           EOF
 
           cat > app/src/main/res/xml/apdu.xml <<'EOF'
@@ -97,12 +106,22 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#6C4DFF" android:pathData="M30,4H78A26,26 0,0 1,104 30V78A26,26 0,0 1,78 104H30A26,26 0,0 1,4 78V30A26,26 0,0 1,30 4Z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M54,24L74,48H61V70H47V48H34Z"/>
+            <path android:strokeColor="#FFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M30,75Q54,93 78,75"/>
+          </vector>
+          EOF
+
           cat > app/src/main/java/com/tapdrop/MainActivity.kt <<'EOF'
           package com.tapdrop
           import android.Manifest.permission.*
           import android.app.Activity
-          import android.content.ContentValues
-          import android.content.Intent
+          import android.content.*
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
           import android.net.Uri
           import android.nfc.NfcAdapter
           import android.nfc.Tag
@@ -110,72 +129,159 @@ jobs:
           import android.os.*
           import android.provider.MediaStore
           import android.provider.OpenableColumns
-          import android.view.Gravity
+          import android.text.InputFilter
+          import android.view.*
           import android.widget.*
           import com.google.android.gms.nearby.Nearby
           import com.google.android.gms.nearby.connection.*
+          import org.json.JSONObject
+
+          class Rings(c: Context) : View(c) {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 8f; color = 0xFF8F75FF.toInt() }
+            override fun onDraw(cv: Canvas) {
+              val now = (SystemClock.uptimeMillis() % 2400) / 2400f
+              for (i in 0..2) {
+                val f = (now + i / 3f) % 1f
+                paint.alpha = ((1 - f) * 110).toInt()
+                cv.drawCircle(width / 2f, height * 0.4f, f * width * 0.8f, paint)
+              }
+              postInvalidateOnAnimation()
+            }
+          }
 
           class MainActivity : Activity() {
             private val id = "com.tapdrop"
             private val nearby by lazy { Nearby.getConnectionsClient(this) }
             private val nfc by lazy { NfcAdapter.getDefaultAdapter(this) }
             private lateinit var status: TextView
+            private lateinit var card: LinearLayout
+            private lateinit var picture: ImageView
+            private lateinit var label: TextView
+            private lateinit var input: EditText
             private var file: Uri? = null
+            private var sending = false
             private var busy = false
-            private var name = "file"
+            private var resumed = false
+            private var meta: JSONObject? = null
             private var incoming: Payload? = null
+
+            private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+            private fun round(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(24).toFloat() }
+            private fun button(t: String, c: Int, click: () -> Unit) = Button(this).apply {
+              text = t; isAllCaps = false; textSize = 17f; setTextColor(Color.WHITE); background = round(c)
+              setOnClickListener { click() }
+              layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) }
+            }
 
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
-              val box = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(60, 60, 60, 60)
-              }
-              status = TextView(this).apply { textSize = 22f; gravity = Gravity.CENTER }
+              TokenService.token = null
+              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(24)) }
+              box.addView(TextView(this).apply { text = "TapShare"; textSize = 34f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
+              status = TextView(this).apply { textSize = 16f; setTextColor(0xFFBBB5D6.toInt()) }
               box.addView(status)
-              box.addView(Button(this).apply {
-                text = "Choose file to send"
-                setOnClickListener {
-                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
-                    .addCategory(Intent.CATEGORY_OPENABLE), 1)
-                }
+              card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                background = round(0xFF251F42.toInt()); setPadding(dp(16), dp(16), dp(16), dp(16)); elevation = dp(8).toFloat()
+              }
+              picture = ImageView(this).apply { adjustViewBounds = true; maxHeight = dp(280) }
+              label = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setTextIsSelectable(true) }
+              card.addView(picture); card.addView(label)
+              box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24); bottomMargin = dp(24) })
+              input = EditText(this).apply {
+                hint = "Add a message"; setTextColor(Color.WHITE); setHintTextColor(0xFF8882A8.toInt())
+                background = round(0xFF251F42.toInt()); setPadding(dp(18), dp(14), dp(18), dp(14))
+                filters = arrayOf(InputFilter.LengthFilter(5000)); maxLines = 4
+              }
+              box.addView(input)
+              box.addView(button("Choose photo or file", 0xFF3A315F.toInt()) {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 1)
               })
-              box.addView(Button(this).apply { text = "Reset"; setOnClickListener { reset() } })
-              setContentView(box)
+              box.addView(button("Ready to send", 0xFF6C4DFF.toInt()) {
+                if (file == null && input.text.isBlank()) say("Type a message or choose a file first") else arm()
+              })
+              box.addView(button("Clear", Color.TRANSPARENT) { clear() })
+              val root = FrameLayout(this).apply { setBackgroundColor(0xFF120E24.toInt()) }
+              root.addView(Rings(this))
+              root.addView(ScrollView(this).apply { addView(box) })
+              setContentView(root)
               val p = mutableListOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
               if (Build.VERSION.SDK_INT >= 31) p += listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT)
               if (Build.VERSION.SDK_INT >= 33) p += NEARBY_WIFI_DEVICES
               requestPermissions(p.toTypedArray(), 2)
-              say("To receive: keep this open and tap phones")
+              clear()
+              shared(intent)
+            }
+
+            override fun onNewIntent(i: Intent) { super.onNewIntent(i); shared(i) }
+            override fun onResume() { super.onResume(); resumed = true; reader() }
+            override fun onPause() { super.onPause(); resumed = false; nfc?.disableReaderMode(this) }
+
+            private fun reader() {
+              if (!resumed) return
+              if (TokenService.token != null) nfc?.disableReaderMode(this)
+              else nfc?.enableReaderMode(this, { onTap(it) }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
             }
 
             private fun say(s: String) = runOnUiThread { status.text = s }
-            override fun onResume() { super.onResume(); if (file == null) listen() }
-            override fun onPause() { super.onPause(); nfc?.disableReaderMode(this) }
 
-            private fun listen() {
-              nfc?.enableReaderMode(this, { onTap(it) },
-                NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
-            }
-
-            private fun reset() {
+            private fun disarm() {
               nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
-              TokenService.token = null; file = null; busy = false; incoming = null
-              listen(); say("To receive: keep this open and tap phones")
+              TokenService.token = null; sending = false; busy = false; incoming = null; meta = null
+              reader()
             }
 
-            override fun onActivityResult(r: Int, c: Int, d: Intent?) {
-              val uri = d?.data ?: return
-              reset()
-              file = uri
-              nfc?.disableReaderMode(this)
-              contentResolver.query(uri, null, null, null, null)?.use {
-                if (it.moveToFirst()) name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+            private fun clear() {
+              disarm(); file = null; input.setText("")
+              show(null, "Hold phones together to receive")
+              say("Ready")
+            }
+
+            private fun show(image: Uri?, words: String) {
+              card.animate().cancel()
+              card.translationY = 0f; card.scaleX = 1f; card.scaleY = 1f; card.alpha = 1f; card.rotationX = 0f
+              picture.setImageDrawable(null)
+              if (image != null) try {
+                picture.setImageBitmap(ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, image)) { d, i, _ ->
+                  val m = maxOf(i.size.width, i.size.height)
+                  if (m > 1080) d.setTargetSampleSize(m / 1080 + 1)
+                })
+              } catch (e: Exception) {}
+              label.text = words
+            }
+
+            private fun fileName(u: Uri): String {
+              contentResolver.query(u, null, null, null, null)?.use {
+                if (it.moveToFirst()) return it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
               }
+              return "file"
+            }
+
+            private fun pick(u: Uri) {
+              disarm(); file = u
+              show(u, fileName(u))
+              arm()
+            }
+
+            @Suppress("DEPRECATION")
+            private fun shared(i: Intent) {
+              if (i.action != Intent.ACTION_SEND) return
+              val words = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.take(5000)
+              val u = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+              clear()
+              if (words != null) input.setText(words)
+              if (u != null) pick(u) else if (words != null) { show(null, "Message ready"); arm() }
+            }
+
+            override fun onActivityResult(r: Int, c: Int, d: Intent?) { d?.data?.let { pick(it) } }
+
+            private fun arm() {
+              disarm(); sending = true
               val t = java.util.UUID.randomUUID().toString().take(8)
               TokenService.token = t
-              nearby.startAdvertising(t, id, connection,
-                AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
-                .addOnSuccessListener { say("Ready. Tap phones to send $name") }
+              reader()
+              nearby.startAdvertising(t, id, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnSuccessListener { say("Tap phones to send") }
                 .addOnFailureListener { say("Error: ${it.message}") }
             }
 
@@ -187,9 +293,9 @@ jobs:
                 val aid = byteArrayOf(0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52)
                 val res = iso.transceive(byteArrayOf(0, 0xA4.toByte(), 4, 0, 7) + aid + byteArrayOf(0))
                 iso.close()
-                if (res.size != 10 || res[8] != 0x90.toByte()) return say("Choose a file on the other phone, then tap")
+                if (res.size != 10 || res[8] != 0x90.toByte()) return say("Press Ready to send on the other phone")
                 busy = true
-                find(String(res, 0, 8))
+                runOnUiThread { card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); find(String(res, 0, 8)) }
               } catch (e: Exception) { say("Tap again and hold still") }
             }
 
@@ -199,8 +305,7 @@ jobs:
                 override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
                   if (info.endpointName != t) return
                   nearby.stopDiscovery()
-                  nearby.requestConnection("receiver", e, connection)
-                    .addOnFailureListener { say("Error: ${it.message}. Press Reset") }
+                  nearby.requestConnection("receiver", e, connection).addOnFailureListener { say("Error: ${it.message}. Press Clear") }
                 }
                 override fun onEndpointLost(e: String) {}
               }, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
@@ -210,43 +315,80 @@ jobs:
             private val connection = object : ConnectionLifecycleCallback() {
               override fun onConnectionInitiated(e: String, i: ConnectionInfo) { nearby.acceptConnection(e, payloads) }
               override fun onConnectionResult(e: String, r: ConnectionResolution) {
-                if (!r.status.isSuccess) return say("Connection failed. Press Reset")
-                val uri = file ?: return say("Receiving…")
+                if (!r.status.isSuccess) return say("Connection failed. Press Clear")
+                if (!sending) return say("Receiving…")
                 say("Sending…")
-                nearby.sendPayload(e, Payload.fromBytes(name.toByteArray()))
-                nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(uri, "r")!!))
+                card.animate().scaleX(1.05f).scaleY(1.05f).setDuration(250).start()
+                val u = file
+                val m = JSONObject().put("text", input.text.toString()).put("hasFile", u != null)
+                if (u != null) m.put("name", fileName(u)).put("mime", contentResolver.getType(u) ?: "application/octet-stream")
+                nearby.sendPayload(e, Payload.fromBytes(m.toString().toByteArray()))
+                if (u != null) nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(u, "r")!!))
               }
-              override fun onDisconnected(e: String) { val last = status.text.toString(); reset(); say(last) }
+              override fun onDisconnected(e: String) { val last = status.text.toString(); disarm(); say(last) }
             }
 
             private val payloads = object : PayloadCallback() {
               override fun onPayloadReceived(e: String, p: Payload) {
-                if (p.type == Payload.Type.BYTES) name = String(p.asBytes()!!)
                 if (p.type == Payload.Type.FILE) incoming = p
+                if (p.type != Payload.Type.BYTES) return
+                val s = String(p.asBytes()!!)
+                if (sending) {
+                  if (s != "ok") return
+                  say("Sent!")
+                  card.animate().translationY(-card.rootView.height.toFloat()).scaleX(0.4f).scaleY(1.5f)
+                    .rotationX(35f).alpha(0f).setDuration(650).withEndAction {
+                      file = null; input.setText(""); show(null, "Sent ✓")
+                      nearby.disconnectFromEndpoint(e); disarm()
+                    }.start()
+                } else {
+                  meta = JSONObject(s)
+                  if (!meta!!.getBoolean("hasFile")) arrive(e, null)
+                }
               }
               override fun onPayloadTransferUpdate(e: String, u: PayloadTransferUpdate) {
-                if (u.status == PayloadTransferUpdate.Status.FAILURE) return say("Transfer failed. Press Reset")
-                if (u.status != PayloadTransferUpdate.Status.SUCCESS) return
-                if (file != null) { if (u.totalBytes > name.toByteArray().size) say("Sent!"); return }
+                if (u.status == PayloadTransferUpdate.Status.FAILURE) return say("Transfer failed. Press Clear")
+                if (u.status != PayloadTransferUpdate.Status.SUCCESS || sending) return
                 val p = incoming ?: return
+                val m = meta ?: return
                 if (p.id != u.payloadId) return
+                incoming = null
                 try {
-                  val values = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, name) }
+                  val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, m.getString("name"))
+                    put(MediaStore.Downloads.MIME_TYPE, m.getString("mime"))
+                  }
                   val out = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
-                  val source = p.asFile()!!.asUri()!!
-                  contentResolver.openInputStream(source)!!.use { i ->
+                  contentResolver.openInputStream(p.asFile()!!.asUri()!!)!!.use { i ->
                     contentResolver.openOutputStream(out)!!.use { o -> i.copyTo(o) }
                   }
-                  say("Saved to Downloads: $name")
+                  arrive(e, out)
                 } catch (x: Exception) { say("Couldn't save: ${x.message}") }
-                nearby.disconnectFromEndpoint(e)
-                busy = false; incoming = null
               }
+            }
+
+            private fun arrive(e: String, saved: Uri?) {
+              val m = meta ?: return
+              meta = null
+              nearby.sendPayload(e, Payload.fromBytes("ok".toByteArray()))
+              val image = if (saved != null && m.getString("mime").startsWith("image/")) saved else null
+              var words = m.getString("text")
+              if (saved != null && image == null) words = m.getString("name") + "\n" + words
+              show(image, words.trim())
+              say(if (saved != null) "Saved to Downloads" else "Message received")
+              card.translationY = -resources.displayMetrics.heightPixels.toFloat()
+              card.scaleX = 0.4f; card.scaleY = 1.5f; card.alpha = 0f
+              card.animate().translationY(0f).scaleX(1f).scaleY(1f).alpha(1f).setStartDelay(450).setDuration(800)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1f)).withEndAction {
+                  card.animate().setStartDelay(0).setInterpolator(null)
+                }.start()
             }
           }
           EOF
       - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TapDrop
-          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk TapShare.apk
+          gh release create v${{ github.run_number }} TapShare.apk --repo "$GITHUB_REPOSITORY" --title "TapShare ${{ github.run_number }}" --notes "Install on both phones"
