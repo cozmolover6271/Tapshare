@@ -489,7 +489,7 @@ jobs:
               card.alpha = 0f
               card.post {
                 rings.go(4)
-                card.translationY = -(card.bottom + card.height).toFloat()
+                card.translationY = -card.bottom.toFloat()
                 card.scaleX = 0.12f; card.scaleY = 2.4f; card.rotationX = 50f; card.alpha = 1f
                 card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 card.animate().translationY(0f).scaleX(1f).scaleY(1f).rotationX(0f)
