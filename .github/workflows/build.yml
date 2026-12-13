@@ -1,1 +1,252 @@
+name: Build TapDrop
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/tapdrop app/src/main/res/xml app/src/main/res/values
 
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          echo 'android.useAndroidX=true' > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.tapdrop'
+            compileSdk 34
+            defaultConfig { applicationId 'com.tapdrop'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies { implementation 'com.google.android.gms:play-services-nearby:19.3.0' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.NFC"/>
+            <uses-permission android:name="android.permission.BLUETOOTH"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_SCAN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-feature android:name="android.hardware.nfc.hce" android:required="true"/>
+            <application android:label="TapDrop">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".TokenService" android:exported="true"
+                  android:permission="android.permission.BIND_NFC_SERVICE">
+                <intent-filter><action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE"/></intent-filter>
+                <meta-data android:name="android.nfc.cardemulation.host_apdu_service" android:resource="@xml/apdu"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="nfc">TapDrop sharing</string></resources>
+          EOF
+
+          cat > app/src/main/res/xml/apdu.xml <<'EOF'
+          <host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:description="@string/nfc" android:requireDeviceUnlock="false">
+            <aid-group android:category="other" android:description="@string/nfc">
+              <aid-filter android:name="F0544150534852"/>
+            </aid-group>
+          </host-apdu-service>
+          EOF
+
+          cat > app/src/main/java/com/tapdrop/TokenService.kt <<'EOF'
+          package com.tapdrop
+          import android.nfc.cardemulation.HostApduService
+          import android.os.Bundle
+
+          class TokenService : HostApduService() {
+            companion object { @Volatile var token: String? = null }
+            override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray {
+              val t = token ?: return byteArrayOf(0x6A, 0x82.toByte())
+              return t.toByteArray() + byteArrayOf(0x90.toByte(), 0x00)
+            }
+            override fun onDeactivated(reason: Int) {}
+          }
+          EOF
+
+          cat > app/src/main/java/com/tapdrop/MainActivity.kt <<'EOF'
+          package com.tapdrop
+          import android.Manifest.permission.*
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.net.Uri
+          import android.nfc.NfcAdapter
+          import android.nfc.Tag
+          import android.nfc.tech.IsoDep
+          import android.os.*
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.view.Gravity
+          import android.widget.*
+          import com.google.android.gms.nearby.Nearby
+          import com.google.android.gms.nearby.connection.*
+
+          class MainActivity : Activity() {
+            private val id = "com.tapdrop"
+            private val nearby by lazy { Nearby.getConnectionsClient(this) }
+            private val nfc by lazy { NfcAdapter.getDefaultAdapter(this) }
+            private lateinit var status: TextView
+            private var file: Uri? = null
+            private var busy = false
+            private var name = "file"
+            private var incoming: Payload? = null
+
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(60, 60, 60, 60)
+              }
+              status = TextView(this).apply { textSize = 22f; gravity = Gravity.CENTER }
+              box.addView(status)
+              box.addView(Button(this).apply {
+                text = "Choose file to send"
+                setOnClickListener {
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE), 1)
+                }
+              })
+              box.addView(Button(this).apply { text = "Reset"; setOnClickListener { reset() } })
+              setContentView(box)
+              val p = mutableListOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
+              if (Build.VERSION.SDK_INT >= 31) p += listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT)
+              if (Build.VERSION.SDK_INT >= 33) p += NEARBY_WIFI_DEVICES
+              requestPermissions(p.toTypedArray(), 2)
+              say("To receive: keep this open and tap phones")
+            }
+
+            private fun say(s: String) = runOnUiThread { status.text = s }
+            override fun onResume() { super.onResume(); if (file == null) listen() }
+            override fun onPause() { super.onPause(); nfc?.disableReaderMode(this) }
+
+            private fun listen() {
+              nfc?.enableReaderMode(this, { onTap(it) },
+                NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+            }
+
+            private fun reset() {
+              nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
+              TokenService.token = null; file = null; busy = false; incoming = null
+              listen(); say("To receive: keep this open and tap phones")
+            }
+
+            override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+              val uri = d?.data ?: return
+              reset()
+              file = uri
+              nfc?.disableReaderMode(this)
+              contentResolver.query(uri, null, null, null, null)?.use {
+                if (it.moveToFirst()) name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+              }
+              val t = java.util.UUID.randomUUID().toString().take(8)
+              TokenService.token = t
+              nearby.startAdvertising(t, id, connection,
+                AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnSuccessListener { say("Ready. Tap phones to send $name") }
+                .addOnFailureListener { say("Error: ${it.message}") }
+            }
+
+            private fun onTap(tag: Tag) {
+              if (busy) return
+              try {
+                val iso = IsoDep.get(tag) ?: return
+                iso.connect()
+                val aid = byteArrayOf(0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52)
+                val res = iso.transceive(byteArrayOf(0, 0xA4.toByte(), 4, 0, 7) + aid + byteArrayOf(0))
+                iso.close()
+                if (res.size != 10 || res[8] != 0x90.toByte()) return say("Choose a file on the other phone, then tap")
+                busy = true
+                find(String(res, 0, 8))
+              } catch (e: Exception) { say("Tap again and hold still") }
+            }
+
+            private fun find(t: String) {
+              say("Connecting…")
+              nearby.startDiscovery(id, object : EndpointDiscoveryCallback() {
+                override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
+                  if (info.endpointName != t) return
+                  nearby.stopDiscovery()
+                  nearby.requestConnection("receiver", e, connection)
+                    .addOnFailureListener { say("Error: ${it.message}. Press Reset") }
+                }
+                override fun onEndpointLost(e: String) {}
+              }, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnFailureListener { busy = false; say("Error: ${it.message}") }
+            }
+
+            private val connection = object : ConnectionLifecycleCallback() {
+              override fun onConnectionInitiated(e: String, i: ConnectionInfo) { nearby.acceptConnection(e, payloads) }
+              override fun onConnectionResult(e: String, r: ConnectionResolution) {
+                if (!r.status.isSuccess) return say("Connection failed. Press Reset")
+                val uri = file ?: return say("Receiving…")
+                say("Sending…")
+                nearby.sendPayload(e, Payload.fromBytes(name.toByteArray()))
+                nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(uri, "r")!!))
+              }
+              override fun onDisconnected(e: String) { val last = status.text.toString(); reset(); say(last) }
+            }
+
+            private val payloads = object : PayloadCallback() {
+              override fun onPayloadReceived(e: String, p: Payload) {
+                if (p.type == Payload.Type.BYTES) name = String(p.asBytes()!!)
+                if (p.type == Payload.Type.FILE) incoming = p
+              }
+              override fun onPayloadTransferUpdate(e: String, u: PayloadTransferUpdate) {
+                if (u.status == PayloadTransferUpdate.Status.FAILURE) return say("Transfer failed. Press Reset")
+                if (u.status != PayloadTransferUpdate.Status.SUCCESS) return
+                if (file != null) { if (u.totalBytes > name.toByteArray().size) say("Sent!"); return }
+                val p = incoming ?: return
+                if (p.id != u.payloadId) return
+                try {
+                  val values = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, name) }
+                  val out = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+                  val source = p.asFile()!!.asUri()!!
+                  contentResolver.openInputStream(source)!!.use { i ->
+                    contentResolver.openOutputStream(out)!!.use { o -> i.copyTo(o) }
+                  }
+                  say("Saved to Downloads: $name")
+                } catch (x: Exception) { say("Couldn't save: ${x.message}") }
+                nearby.disconnectFromEndpoint(e)
+                busy = false; incoming = null
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TapDrop
+          path: app/build/outputs/apk/debug/app-debug.apk
