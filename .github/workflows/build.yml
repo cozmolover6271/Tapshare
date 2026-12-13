@@ -596,6 +596,11 @@ jobs:
               if (busy) return
               try {
                 val iso = IsoDep.get(tag) ?: return
+                // Start on physical NFC detection, not after Nearby finishes connecting.
+                runOnUiThread {
+                  card.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                  playLiquidRipple()
+                }
                 iso.connect(); iso.timeout = 1500
                 val aid = byteArrayOf(0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52)
                 val response = iso.transceive(byteArrayOf(0, 0xA4.toByte(), 4, 0, 7) + aid + byteArrayOf(0))
@@ -612,45 +617,80 @@ jobs:
               } catch (_: Exception) { say("Hold the phones together and tap again") }
             }
 
+            // A real screen-space refraction wave. The wave begins at the top edge,
+            // then travels down and outward, displacing the rendered UI underneath it.
+            // It deliberately has no bright outline: the movement of the interface is the effect.
             private fun playLiquidRipple() {
-              if (Build.VERSION.SDK_INT < 33 || root.width == 0 || root.height == 0) return
+              if (Build.VERSION.SDK_INT < 33) return
+              if (root.width == 0 || root.height == 0) {
+                root.post { playLiquidRipple() }
+                return
+              }
+
               rippleAnimator?.cancel()
+              root.setRenderEffect(null)
+
+              val density = resources.displayMetrics.density
               val shader = RuntimeShader("""
                 uniform shader img;
                 uniform float2 res;
                 uniform float2 center;
                 uniform float t;
+                uniform float amplitude;
+
                 half4 main(float2 p) {
                   float2 delta = p - center;
-                  float distanceFromCenter = length(delta);
-                  float radius = t * length(res) * 1.18;
-                  float wave = distanceFromCenter - radius;
-                  float spread = length(res) * 0.052;
-                  float envelope = exp(-(wave * wave) / (spread * spread + 1.0));
-                  float2 direction = delta / max(distanceFromCenter, 0.001);
-                  float strength = (1.0 - t * 0.38);
-                  float radial = sin(wave * 0.075) * envelope * 34.0 * strength;
-                  float secondary = sin(wave * 0.038 - 1.2) * envelope * 9.0;
-                  float tangentWave = sin(wave * 0.047) * envelope * 6.0;
+                  float distanceFromOrigin = length(delta);
+                  float maxDimension = max(res.x, res.y);
+
+                  // The moving front is a broad, soft wave rather than a thin ring.
+                  float radius = t * maxDimension * 1.34;
+                  float wave = distanceFromOrigin - radius;
+                  float width = maxDimension * 0.085;
+                  float envelope = exp(-(wave * wave) / (2.0 * width * width));
+
+                  float2 direction = delta / max(distanceFromOrigin, 0.001);
                   float2 tangent = float2(-direction.y, direction.x);
-                  float2 offset = direction * (radial + secondary) + tangent * tangentWave;
-                  half4 color = img.eval(p + offset);
-                  float shine = envelope * (0.12 + 0.10 * sin(wave * 0.09));
-                  color.rgb += half3(shine) * color.a;
-                  return color;
+
+                  // Multiple low-frequency bends make the screen visibly stretch,
+                  // compress and shear as the wave passes over each UI element.
+                  float primary = sin(wave * 0.042) * envelope * amplitude;
+                  float secondary = sin(wave * 0.021 - 1.15) * envelope * amplitude * 0.42;
+                  float sideways = sin(wave * 0.031 + 0.7) * envelope * amplitude * 0.30;
+                  float2 offset = direction * (primary + secondary)
+                                + tangent * sideways;
+
+                  // A little broad-area lensing behind the wave gives the surface
+                  // a flexible-glass feel instead of a flat ripple overlay.
+                  float lens = exp(-(distanceFromOrigin * distanceFromOrigin) /
+                                   (maxDimension * maxDimension * 0.72));
+                  offset += direction * lens * sin(t * 3.14159) * amplitude * 0.10;
+
+                  return img.eval(p + offset);
                 }
               """)
+
               shader.setFloatUniform("res", root.width.toFloat(), root.height.toFloat())
-              shader.setFloatUniform("center", root.width * 0.5f, root.height * 0.5f)
+              // Top-centre origin: the wave expands down the screen from the first touch.
+              shader.setFloatUniform("center", root.width * 0.5f, 0f)
+              shader.setFloatUniform("amplitude", 54f * density)
+
               rippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 820L
+                duration = 900L
+                interpolator = android.view.animation.LinearInterpolator()
                 addUpdateListener { animator ->
                   shader.setFloatUniform("t", animator.animatedValue as Float)
                   root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"))
                 }
                 addListener(object : AnimatorListenerAdapter() {
-                  override fun onAnimationEnd(animation: Animator) { root.setRenderEffect(null) }
-                  override fun onAnimationCancel(animation: Animator) { root.setRenderEffect(null) }
+                  override fun onAnimationEnd(animation: Animator) {
+                    root.setRenderEffect(null)
+                    rippleAnimator = null
+                  }
+                  override fun onAnimationCancel(animation: Animator) {
+                    root.setRenderEffect(null)
+                    rippleAnimator = null
+                  }
                 })
                 start()
               }
@@ -663,7 +703,7 @@ jobs:
                 root.alpha = 1f
                 if (Build.VERSION.SDK_INT >= 21 && root.width > 0 && root.height > 0) {
                   val reveal = ViewAnimationUtils.createCircularReveal(
-                    root, root.width / 2, root.height / 2, 0f,
+                    root, root.width / 2, 0, 0f,
                     hypot(root.width.toDouble(), root.height.toDouble()).toFloat()
                   )
                   reveal.duration = 680L
@@ -697,8 +737,8 @@ jobs:
                 if (!result.status.isSuccess) {
                   failAndRetry("connection failed (${result.status.statusCode})"); return
                 }
-                // Only show the success ripple after Nearby reports a real connection.
-                playLiquidRipple()
+                // The liquid ripple already started at NFC contact. Keep the original
+                // connection-success rings, haptic and card pulse as separate feedback.
                 rings.go(2)
                 card.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 if (!sending) { say("Connected — receiving…"); return }
