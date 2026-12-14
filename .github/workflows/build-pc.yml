@@ -14,7 +14,13 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install pyinstaller
       - run: pyinstaller --onefile --name TapShare tapshare_pc.py
-      - name: Publish
+      - name: Publish to the fixed pc-latest release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create pc-${{ github.run_number }} dist/TapShare.exe --repo "$env:GITHUB_REPOSITORY" --title "TapShare PC ${{ github.run_number }}" --notes "Double-click TapShare.exe"
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          gh release view pc-latest --repo $repo 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create pc-latest --repo $repo --title "TapShare for PC (always the newest)" --notes "Download TapShare.exe and double-click it." --latest=false
+          }
+          gh release upload pc-latest dist/TapShare.exe --clobber --repo $repo
