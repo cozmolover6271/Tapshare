@@ -104,32 +104,111 @@ rep('confirm.visibility = if (t.isNullOrBlank()) View.GONE else View.VISIBLE',
 if (!t.isNullOrBlank()) input.visibility = View.VISIBLE''')
 rep('private fun clear() {', '''private fun clear() {
 input.visibility = View.GONE''')
-rep('settings = role(FrameLayout(this).apply', '''val menu = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-var plus: View? = null
+rep('settings = role(FrameLayout(this).apply', '''val scrim = View(this).apply { setBackgroundColor(0xB3000000.toInt()); visibility = View.GONE }
+val menu = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END; visibility = View.GONE; clipChildren = false }
+val fab = TextView(this).apply { text = "+"; textSize = 32f; gravity = Gravity.CENTER; tag = "fab"; elevation = dp(6).toFloat() }
+var menuOpen = false
 fun showMenu(show: Boolean) {
-  menu.visibility = if (show) View.VISIBLE else View.GONE
-  if (show) { menu.alpha = 0f; menu.translationY = dp(20).toFloat(); menu.animate().alpha(1f).translationY(0f).setDuration(200).start() }
-  plus?.animate()?.rotation(if (show) 45f else 0f)?.setDuration(200)?.start()
+  if (show == menuOpen) return
+  menuOpen = show
+  val bg = GradientDrawable().apply { setColor(if (show) pal.pri else pal.priC) }
+  fab.background = bg; fab.setTextColor(if (show) pal.onPri else pal.onPriC)
+  android.animation.ValueAnimator.ofFloat(dp(if (show) 20 else 32).toFloat(), dp(if (show) 32 else 20).toFloat()).apply {
+    duration = 300; addUpdateListener { bg.cornerRadius = it.animatedValue as Float }; start()
+  }
+  fab.animate().rotation(if (show) 45f else 0f).setDuration(350)
+    .setInterpolator(android.view.animation.OvershootInterpolator(2f)).start()
+  scrim.animate().cancel(); menu.animate().cancel()
+  if (show) {
+    scrim.visibility = View.VISIBLE; scrim.alpha = 0f; scrim.animate().alpha(1f).setDuration(200).start()
+    menu.visibility = View.VISIBLE; menu.alpha = 1f
+    for (i in 0 until menu.childCount) {
+      val c = menu.getChildAt(i)
+      c.alpha = 0f; c.translationY = dp(24).toFloat(); c.scaleX = 0.6f; c.scaleY = 0.6f; c.pivotX = dp(120).toFloat()
+      c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setStartDelay((menu.childCount - 1 - i) * 45L)
+        .setDuration(320).setInterpolator(android.view.animation.OvershootInterpolator(1.8f)).start()
+    }
+  } else {
+    scrim.animate().alpha(0f).setDuration(180).withEndAction { if (!menuOpen) scrim.visibility = View.GONE }.start()
+    menu.animate().alpha(0f).setDuration(150).withEndAction { if (!menuOpen) menu.visibility = View.GONE }.start()
+  }
 }
-menu.addView(button("File", "filled") {
-  showMenu(false)
+fun item(name: String, act: () -> Unit) {
+  val pill = TextView(this).apply {
+    text = name; textSize = 16f; gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD
+    setPadding(dp(24), 0, dp(24), 0)
+    setOnClickListener { showMenu(false); act() }
+  }
+  menu.addView(pill, LinearLayout.LayoutParams(-2, dp(56)).apply { topMargin = dp(8) })
+}
+item("\u2191   File") {
   startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 1)
-})
-menu.addView(button("Text", "filled") {
-  showMenu(false)
+}
+item("\u270E   Text") {
   input.visibility = View.VISIBLE; input.requestFocus()
   (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(input, 0)
-})
-menu.addView(button("Clear", "tonal") { showMenu(false); clear() })
-plus = icon("+") { showMenu(menu.visibility != View.VISIBLE) }
-(plus as TextView).textSize = 32f
-root.addView(menu, FrameLayout.LayoutParams(dp(150), -2, Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(164)) })
-root.addView(plus, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(92)) })
+}
+item("\u232B   Clear") { clear() }
+scrim.setOnClickListener { showMenu(false) }
+fab.setOnClickListener {
+  for (i in 0 until menu.childCount) (menu.getChildAt(i) as TextView).apply {
+    background = GradientDrawable().apply { setColor(pal.priC); cornerRadius = dp(28).toFloat() }
+    setTextColor(pal.onPriC)
+  }
+  showMenu(!menuOpen)
+}
+root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+root.addView(menu, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(168)) })
+root.addView(fab, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(92)) })
 settings = role(FrameLayout(this).apply''')
 
 # shorter description
 s, n = re.subn(r'text = "Connect to a phone once, then keep sharing\..*?"\n', 'text = "Tap a phone to connect, then swipe up on the box to send."\n', s)
 if n != 1:
     raise SystemExit('PATCH FAILED at: description')
+
+
+# fab colours follow the theme
+rep('"icon" -> (v as TextView).apply {', '''"fab" -> (v as TextView).apply {
+  setTextColor(pal.onPriC)
+  background = GradientDrawable().apply { setColor(pal.priC); cornerRadius = dp(20).toFloat() }
+}
+"icon" -> (v as TextView).apply {''')
+
+# reconnect arrow sits next to Disconnect
+rep('''again.addView(spin, LinearLayout.LayoutParams(dp(48), dp(48)))
+flow.addView(again)
+''', '')
+rep('box.addView(flow, 1)', '''val off = flow.getChildAt(flow.childCount - 1)
+flow.removeView(off)
+again.gravity = Gravity.CENTER_VERTICAL
+again.addView(off, LinearLayout.LayoutParams(0, dp(56), 1f))
+again.addView(spin, LinearLayout.LayoutParams(dp(56), dp(56)).apply { leftMargin = dp(10) })
+flow.addView(again, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+box.addView(flow, 1)''')
+
+# while TapShare is open, send NFC taps straight to it and let it answer them
+rep('override fun onPause() { super.onPause(); resumed = false;', '''override fun onPostResume() {
+  super.onPostResume()
+  try {
+    val adapter = nfc ?: return
+    val back = android.app.PendingIntent.getActivity(this, 7,
+      Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+      android.app.PendingIntent.FLAG_MUTABLE)
+    val filter = IntentFilter(NfcAdapter.ACTION_NDEF_DISCOVERED).apply { addDataScheme("tapshare") }
+    adapter.enableForegroundDispatch(this, back, arrayOf(filter), null)
+    android.nfc.cardemulation.CardEmulation.getInstance(adapter)
+      .setPreferredService(this, ComponentName(this, TokenService::class.java))
+  } catch (e: Exception) {}
+}
+override fun onPause() {
+  try {
+    nfc?.let {
+      it.disableForegroundDispatch(this)
+      android.nfc.cardemulation.CardEmulation.getInstance(it).unsetPreferredService(this)
+    }
+  } catch (e: Exception) {}
+  super.onPause(); resumed = false;''')
+rep('nfc?.disableReaderMode(this)}', 'nfc?.disableReaderMode(this) }')
 
 open(p, 'w', encoding='utf-8').write(s)
