@@ -211,4 +211,9 @@ override fun onPause() {
   super.onPause(); resumed = false;''')
 rep('nfc?.disableReaderMode(this)}', 'nfc?.disableReaderMode(this) }')
 
+
+# settings must cover the raised plus button
+rep('root.addView(settings, FrameLayout.LayoutParams(-1, -1))', '''settings.elevation = dp(24).toFloat()
+root.addView(settings, FrameLayout.LayoutParams(-1, -1))''')
+
 open(p, 'w', encoding='utf-8').write(s)
