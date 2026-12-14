@@ -1796,6 +1796,19 @@ jobs:
           open(main, 'w', encoding='utf-8').write(s)
           print('third pass done')
           PY
+      - name: Fourth pass - faster Tap to share
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(main, encoding='utf-8').read()
+          n = s.count('Strategy.P2P_POINT_TO_POINT')
+          if n == 0:
+              print('WARN: skipped (strategy not found)')
+          else:
+              s = s.replace('Strategy.P2P_POINT_TO_POINT', 'Strategy.P2P_CLUSTER')
+              open(main, 'w', encoding='utf-8').write(s)
+              print('switched %d places to the fast mode' % n)
+          PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
