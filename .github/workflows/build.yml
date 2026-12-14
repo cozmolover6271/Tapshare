@@ -1664,6 +1664,76 @@ jobs:
               open(p, 'w', encoding='utf-8').write(s)
           print('patch done')
           PY
+      - name: Second pass fixes
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(main, encoding='utf-8').read()
+
+          def rep(old, new, many=False):
+              global s
+              n = s.count(old)
+              if n == 0 or (n > 1 and not many):
+                  print('WARN: skipped (found %d times): %s' % (n, old[:70]))
+                  return
+              s = s.replace(old, new)
+
+          # Crash: never put NFC into the alternative-discovery mode (Nearby throws when it is set)
+          rep('val armed = TokenService.token != null && !hopRead', 'val armed = false')
+          rep('nfc?.disableReaderMode(this)', 'try { nfc?.disableReaderMode(this) } catch (_t: Throwable) {}', True)
+
+          # Saved phones skip the accept tap
+          rep('i.endpointName != lastName', '(i.endpointName != lastName && !savedSet().contains(i.endpointName))', True)
+
+          # X button shows whenever a file is attached
+          rep('private fun show(image: Uri?, words: String) {', """private fun show(image: Uri?, words: String) {
+            showInner(image, words)
+            dropBtn.visibility = if (file != null) View.VISIBLE else View.GONE
+          }
+
+          private fun showInner(image: Uri?, words: String) {""")
+
+          # Keep file and message when switching tabs
+          rep('private fun setTab(w: Boolean) {', """private fun setTab(w: Boolean) {
+            if (w == wireless) return
+            val kf = file; val kt = input.text.toString()
+            setTabInner(w)
+            if (kt.isNotBlank()) input.setText(kt)
+            if (kf != null) pick(kf)
+            else if (kt.isNotBlank()) {
+              if (wireless) show(null, kt + "\\nSwipe up to send") else { show(null, "Message ready"); arm() }
+            }
+          }
+
+          private fun setTabInner(w: Boolean) {""")
+
+          # Loading bar, saved star and long-press on each phone circle
+          rep('private fun showPeers() {', """private fun showPeers() { showPeersInner(); try { decorate() } catch (_t: Throwable) {} }
+
+          private fun decorate() {
+            val d = if (connecting()) dialing else null
+            val dn = d?.let { pretty(air[it]) }
+            val tn = tapTarget?.let { t -> air.values.firstOrNull { it.endsWith("#$t") }?.let { pretty(it) } }
+            val keep = savedSet().map { pretty(it) }
+            for (i in 0 until peers.childCount) {
+              val item = peers.getChildAt(i) as? LinearLayout ?: continue
+              val lab = item.getChildAt(1) as? TextView ?: continue
+              val txt = lab.text.toString().removeSuffix(" ✓")
+              val ep = air.entries.firstOrNull { pretty(it.value) == txt }?.key ?: continue
+              item.setOnLongClickListener { saveRequest(ep); true }
+              if (item.childCount > 2) continue
+              if (keep.contains(txt)) item.addView(role(TextView(this).apply { text = "★ saved"; textSize = 11f; gravity = Gravity.CENTER }, "muted"))
+              if (txt == dn || txt == tn) item.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                isIndeterminate = true; indeterminateTintList = ColorStateList.valueOf(pal.pri)
+              }, LinearLayout.LayoutParams(dp(64), dp(4)).apply { topMargin = dp(6) })
+            }
+          }
+
+          private fun showPeersInner() {""")
+
+          open(main, 'w', encoding='utf-8').write(s)
+          print('second pass done')
+          PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
