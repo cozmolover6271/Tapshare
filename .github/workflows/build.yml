@@ -1489,7 +1489,14 @@ jobs:
           print("NFC reader patch applied successfully")
           PY
       
-      - name: Add NFC cold-start fallback
+      - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
+      - run: gradle assembleDebug
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk TapShare.apk
+          gh release create v${{ github.run_number }} TapShare.apk --repo "$GITHUB_REPOSITORY" --title "TapShare ${{ github.run_number }}" --notes "Install on both phones"
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
