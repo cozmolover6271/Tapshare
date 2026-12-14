@@ -1366,6 +1366,86 @@ jobs:
           EOF
       - run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/patch.py -o patch.py && python3 patch.py
       - run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/lan_patch.py -o lan_patch.py && python3 lan_patch.py
+      - name: Fix NFC reader and tap detection
+        run: |
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+
+          old = '''            private fun reader() {
+              if (!resumed) return
+              if (TokenService.token != null) nfc?.disableReaderMode(this)
+            }'''
+
+          new = '''            private fun reader() {
+              if (!resumed) return
+              val adapter = nfc ?: return
+
+              if (!adapter.isEnabled || TokenService.token != null) {
+                adapter.disableReaderMode(this)
+                return
+              }
+
+              try {
+                adapter.enableReaderMode(this, { tag ->
+                  val iso = IsoDep.get(tag) ?: return@enableReaderMode
+                  try {
+                    iso.connect()
+                    iso.timeout = 3000
+
+                    val command = byteArrayOf(
+                      0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+                      0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52,
+                      0x00
+                    )
+
+                    val response = iso.transceive(command)
+
+                    if (response.size > 2 &&
+                        response[response.size - 2] == 0x90.toByte() &&
+                        response[response.size - 1] == 0x00.toByte()) {
+
+                      val received = String(response, 0, response.size - 2)
+
+                      runOnUiThread {
+                        if (received.startsWith("F")) {
+                          flowTap(received.drop(1), false)
+                        } else if (received.isNotBlank() && !busy) {
+                          setTab(false)
+                          clear()
+                          show(null, "Receiving…")
+                          busy = true
+                          ripple()
+                          find(received)
+                          val n = attempt
+                          card.postDelayed({
+                            if (n == attempt && busy && meta == null &&
+                                incoming == null && reveal == null) retry()
+                          }, 12000)
+                        }
+                      }
+                    }
+                  } catch (e: Exception) {
+                    runOnUiThread {
+                      say("Couldn't read the tap. Hold the phones together and try again")
+                    }
+                  } finally {
+                    try { iso.close() } catch (e: Exception) {}
+                  }
+                }, NfcAdapter.FLAG_READER_NFC_A or
+                    NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+              } catch (e: Exception) {
+                say("NFC reader unavailable: ${e.message}")
+              }
+            }'''
+
+          if s.count(old) != 1:
+            raise SystemExit("NFC PATCH FAILED: couldn't find the original reader() function")
+
+          s = s.replace(old, new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("NFC reader patch applied")
+          PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
