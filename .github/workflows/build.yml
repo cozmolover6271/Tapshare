@@ -1655,6 +1655,69 @@ jobs:
                           0x53, 0x48, 0x52, 0x00
                       )
 
+      - name: Add NFC cold-start fallback
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("app/src/main/AndroidManifest.xml")
+          s = manifest.read_text(encoding="utf-8")
+
+          if "android.nfc.action.TECH_DISCOVERED" not in s:
+              pos = s.rfind("</activity>")
+              if pos < 0:
+                  raise SystemExit("Could not find MainActivity closing tag")
+
+              line_start = s.rfind("\n", 0, pos) + 1
+              close_indent = s[line_start:pos]
+              child_indent = close_indent + "    "
+
+              addition = (
+                  "\n" + child_indent + '<intent-filter>\n'
+                  + child_indent + '    <action android:name="android.nfc.action.TECH_DISCOVERED"/>\n'
+                  + child_indent + '    <category android:name="android.intent.category.DEFAULT"/>\n'
+                  + child_indent + '</intent-filter>\n'
+                  + child_indent + '<meta-data android:name="android.nfc.action.TECH_DISCOVERED"\n'
+                  + child_indent + '    android:resource="@xml/nfc_tech_filter"/>\n'
+                  + close_indent
+              )
+
+              s = s[:pos] + addition + s[pos:]
+              manifest.write_text(s, encoding="utf-8")
+
+          xml = Path("app/src/main/res/xml/nfc_tech_filter.xml")
+          xml.parent.mkdir(parents=True, exist_ok=True)
+          xml.write_text(
+              '''<resources>
+                <tech-list>
+                  <tech>android.nfc.tech.IsoDep</tech>
+                </tech-list>
+              </resources>''',
+              encoding="utf-8"
+          )
+
+          p = Path("app/src/main/java/com/tapdrop/MainActivity.kt")
+          s = p.read_text(encoding="utf-8")
+
+          marker = '            @Suppress("DEPRECATION")\n            private fun shared(i: Intent, cold: Boolean) {'
+
+          helper = '''
+          private fun readColdTag(tag: Tag) {
+              val iso = IsoDep.get(tag) ?: return
+
+              Thread {
+                  var received: String? = null
+
+                  try {
+                      iso.connect()
+                      iso.timeout = 3000
+
+                      val command = byteArrayOf(
+                          0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+                          0xF0.toByte(), 0x54, 0x41, 0x50,
+                          0x53, 0x48, 0x52, 0x00
+                      )
+
                       val response = iso.transceive(command)
 
                       if (response.size > 2 &&
@@ -1720,6 +1783,7 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("NFC cold-start fallback added successfully")
           PY
+
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
