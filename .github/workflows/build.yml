@@ -1369,82 +1369,124 @@ jobs:
       - name: Fix NFC reader and tap detection
         run: |
           python3 - <<'PY'
+          import re
+          import textwrap
+
           p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
           s = open(p, encoding='utf-8').read()
 
-          old = '''            private fun reader() {
-              if (!resumed) return
-              if (TokenService.token != null) nfc?.disableReaderMode(this)
-            }'''
+          match = re.search(
+              r'(?m)^([ \t]*)private\s+fun\s+reader\s*\(\s*\)\s*\{',
+              s
+          )
 
-          new = '''            private fun reader() {
+          if not match:
+              raise SystemExit(
+                  "NFC PATCH FAILED: reader() function not found. "
+                  "No source code was changed."
+              )
+
+          indent = match.group(1)
+          start = match.start()
+          opening = match.end() - 1
+
+          depth = 0
+          end = None
+
+          for i in range(opening, len(s)):
+              if s[i] == '{':
+                  depth += 1
+              elif s[i] == '}':
+                  depth -= 1
+                  if depth == 0:
+                      end = i + 1
+                      break
+
+          if end is None:
+              raise SystemExit("NFC PATCH FAILED: couldn't find function end")
+
+          new_function = '''
+          private fun reader() {
               if (!resumed) return
               val adapter = nfc ?: return
 
               if (!adapter.isEnabled || TokenService.token != null) {
-                adapter.disableReaderMode(this)
-                return
+                  adapter.disableReaderMode(this)
+                  return
               }
 
               try {
-                adapter.enableReaderMode(this, { tag ->
-                  val iso = IsoDep.get(tag) ?: return@enableReaderMode
-                  try {
-                    iso.connect()
-                    iso.timeout = 3000
+                  adapter.enableReaderMode(
+                      this,
+                      { tag ->
+                          val iso = IsoDep.get(tag)
+                          if (iso != null) {
+                              try {
+                                  iso.connect()
+                                  iso.timeout = 3000
 
-                    val command = byteArrayOf(
-                      0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
-                      0xF0.toByte(), 0x54, 0x41, 0x50, 0x53, 0x48, 0x52,
-                      0x00
-                    )
+                                  val command = byteArrayOf(
+                                      0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+                                      0xF0.toByte(), 0x54, 0x41, 0x50,
+                                      0x53, 0x48, 0x52, 0x00
+                                  )
 
-                    val response = iso.transceive(command)
+                                  val response = iso.transceive(command)
 
-                    if (response.size > 2 &&
-                        response[response.size - 2] == 0x90.toByte() &&
-                        response[response.size - 1] == 0x00.toByte()) {
+                                  if (response.size > 2 &&
+                                      response[response.size - 2] == 0x90.toByte() &&
+                                      response[response.size - 1] == 0x00.toByte()) {
 
-                      val received = String(response, 0, response.size - 2)
+                                      val received = String(
+                                          response, 0, response.size - 2
+                                      )
 
-                      runOnUiThread {
-                        if (received.startsWith("F")) {
-                          flowTap(received.drop(1), false)
-                        } else if (received.isNotBlank() && !busy) {
-                          setTab(false)
-                          clear()
-                          show(null, "Receiving…")
-                          busy = true
-                          ripple()
-                          find(received)
-                          val n = attempt
-                          card.postDelayed({
-                            if (n == attempt && busy && meta == null &&
-                                incoming == null && reveal == null) retry()
-                          }, 12000)
-                        }
-                      }
-                    }
-                  } catch (e: Exception) {
-                    runOnUiThread {
-                      say("Couldn't read the tap. Hold the phones together and try again")
-                    }
-                  } finally {
-                    try { iso.close() } catch (e: Exception) {}
-                  }
-                }, NfcAdapter.FLAG_READER_NFC_A or
-                    NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+                                      runOnUiThread {
+                                          if (received.startsWith("F")) {
+                                              flowTap(received.drop(1), false)
+                                          } else if (received.isNotBlank() && !busy) {
+                                              setTab(false)
+                                              clear()
+                                              show(null, "Receiving…")
+                                              busy = true
+                                              ripple()
+                                              find(received)
+
+                                              val n = attempt
+                                              card.postDelayed({
+                                                  if (n == attempt && busy &&
+                                                      meta == null && incoming == null &&
+                                                      reveal == null) retry()
+                                              }, 12000)
+                                          }
+                                      }
+                                  }
+                              } catch (e: Exception) {
+                                  runOnUiThread {
+                                      say("Couldn't read the tap. Hold the phones together and try again")
+                                  }
+                              } finally {
+                                  try { iso.close() } catch (e: Exception) {}
+                              }
+                          }
+                      },
+                      NfcAdapter.FLAG_READER_NFC_A or
+                          NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+                      null
+                  )
               } catch (e: Exception) {
-                say("NFC reader unavailable: ${e.message}")
+                  say("NFC reader unavailable: ${e.message}")
               }
-            }'''
+          }
+          '''
 
-          if s.count(old) != 1:
-            raise SystemExit("NFC PATCH FAILED: couldn't find the original reader() function")
+          replacement = textwrap.dedent(new_function).strip()
+          replacement = textwrap.indent(replacement, indent)
 
-          s = s.replace(old, new)
+          s = s[:start] + replacement + s[end:]
+
           open(p, 'w', encoding='utf-8').write(s)
-          print("NFC reader patch applied")
+          print("NFC reader patch applied successfully")
           PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
