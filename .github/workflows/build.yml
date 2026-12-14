@@ -1375,25 +1375,15 @@ jobs:
           p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
           s = open(p, encoding='utf-8').read()
 
-          match = re.search(
-              r'(?m)^([ \t]*)private\s+fun\s+reader\s*\(\s*\)\s*\{',
-              s
-          )
-
+          match = re.search(r'(?m)^([ \t]*)private\s+fun\s+reader\s*\(\s*\)\s*\{', s)
           if not match:
-              raise SystemExit(
-                  "NFC PATCH FAILED: reader() function not found. "
-                  "No source code was changed."
-              )
+              raise SystemExit("NFC PATCH FAILED: reader() function not found")
 
           indent = match.group(1)
           start = match.start()
-          opening = match.end() - 1
-
           depth = 0
           end = None
-
-          for i in range(opening, len(s)):
+          for i in range(match.end() - 1, len(s)):
               if s[i] == '{':
                   depth += 1
               elif s[i] == '}':
@@ -1401,7 +1391,6 @@ jobs:
                   if depth == 0:
                       end = i + 1
                       break
-
           if end is None:
               raise SystemExit("NFC PATCH FAILED: couldn't find function end")
 
@@ -1424,23 +1413,17 @@ jobs:
                               try {
                                   iso.connect()
                                   iso.timeout = 3000
-
                                   val command = byteArrayOf(
                                       0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
                                       0xF0.toByte(), 0x54, 0x41, 0x50,
                                       0x53, 0x48, 0x52, 0x00
                                   )
-
                                   val response = iso.transceive(command)
 
                                   if (response.size > 2 &&
                                       response[response.size - 2] == 0x90.toByte() &&
                                       response[response.size - 1] == 0x00.toByte()) {
-
-                                      val received = String(
-                                          response, 0, response.size - 2
-                                      )
-
+                                      val received = String(response, 0, response.size - 2)
                                       runOnUiThread {
                                           if (received.startsWith("F")) {
                                               flowTap(received.drop(1), false)
@@ -1451,12 +1434,10 @@ jobs:
                                               busy = true
                                               ripple()
                                               find(received)
-
                                               val n = attempt
                                               card.postDelayed({
-                                                  if (n == attempt && busy &&
-                                                      meta == null && incoming == null &&
-                                                      reveal == null) retry()
+                                                  if (n == attempt && busy && meta == null &&
+                                                      incoming == null && reveal == null) retry()
                                               }, 12000)
                                           }
                                       }
@@ -1470,8 +1451,7 @@ jobs:
                               }
                           }
                       },
-                      NfcAdapter.FLAG_READER_NFC_A or
-                          NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+                      NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
                       null
                   )
               } catch (e: Exception) {
@@ -1480,23 +1460,68 @@ jobs:
           }
           '''
 
-          replacement = textwrap.dedent(new_function).strip()
-          replacement = textwrap.indent(replacement, indent)
-
+          replacement = textwrap.indent(textwrap.dedent(new_function).strip(), indent)
           s = s[:start] + replacement + s[end:]
-
           open(p, 'w', encoding='utf-8').write(s)
           print("NFC reader patch applied successfully")
           PY
-      
-      - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
-      - run: gradle assembleDebug
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Sending phone stops reading so the other phone always reads it
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk TapShare.apk
-          gh release create v${{ github.run_number }} TapShare.apk --repo "$GITHUB_REPOSITORY" --title "TapShare ${{ github.run_number }}" --notes "Install on both phones"
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+          old = "val adapter = nfc ?: return\n\n"
+          if s.count(old) != 1:
+              raise SystemExit('PATCH FAILED at: tap direction')
+          new = old + """
+          // Android 15+: while armed for tap-to-share, only listen. If this phone reads the other one, the tap just vibrates.
+          if (Build.VERSION.SDK_INT >= 35) try {
+              val armed = TokenService.token?.startsWith("F") == false
+              if (armed) NfcAdapter::class.java
+                  .getMethod("setDiscoveryTechnology", Activity::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                  .invoke(adapter, this, 0, Int.MIN_VALUE)
+              else NfcAdapter::class.java
+                  .getMethod("resetDiscoveryTechnology", Activity::class.java)
+                  .invoke(adapter, this)
+          } catch (e: Exception) {}
+          """
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new))
+          print('tap direction patch applied')
+          PY
+      - name: Flow mode tap - phones take turns reading
+        run: |
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+
+          def rep(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit('PATCH FAILED at: ' + old)
+              s = s.replace(old, new)
+
+          # In Flow mode both phones wait to be read, so make them swap roles at random times
+          rep('private fun reader() {', """private var hopRead = false
+          private val hop: Runnable = object : Runnable {
+            override fun run() {
+              if (!resumed || TokenService.token?.startsWith("F") != true) return
+              if (SystemClock.uptimeMillis() - TokenService.tappedAt < 3000) { handler.postDelayed(this, 1000); return }
+              hopRead = !hopRead
+              reader()
+            }
+          }
+
+          private fun reader() {
+          handler.removeCallbacks(hop)
+          if (resumed && TokenService.token?.startsWith("F") == true) handler.postDelayed(hop, (250L..650L).random())
+          else hopRead = false""")
+          rep('val armed = TokenService.token?.startsWith("F") == false', 'val armed = TokenService.token != null && !hopRead')
+          rep('if (!adapter.isEnabled || TokenService.token != null) {', 'if (!adapter.isEnabled || (TokenService.token != null && !hopRead)) {')
+          rep('if (wireless) TokenService.token = if (prefs.getBoolean("nfctap", true)) "F" + uid else null',
+              'if (wireless) { TokenService.token = if (prefs.getBoolean("nfctap", true)) "F" + uid else null; reader() }')
+          open(p, 'w', encoding='utf-8').write(s)
+          print('flow tap patch applied')
+          PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
