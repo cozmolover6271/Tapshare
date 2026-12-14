@@ -1659,7 +1659,7 @@ jobs:
             }
 
             private fun showPeers() {""")
-
+          rep(main, 'import android.widget.*', 'import android.widget.*\nimport android.content.res.ColorStateList')
           for p, s in files.items():
               open(p, 'w', encoding='utf-8').write(s)
           print('patch done')
