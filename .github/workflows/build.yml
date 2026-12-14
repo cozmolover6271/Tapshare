@@ -1771,7 +1771,11 @@ jobs:
 
           # Loading bar on BOTH phones (the phone being connected to now shows it too)
           rep('val dn = d?.let { pretty(air[it]) }', 'val dn = d?.let { pretty(air[it] ?: names[it]) }')
-          rep('names[e] = i.endpointName', 'names[e] = i.endpointName; dialing = e; connectingAt = SystemClock.uptimeMillis(); showPeers()')
+          rep('names[e] = i.endpointName', """names[e] = i.endpointName; dialing = e; connectingAt = SystemClock.uptimeMillis(); showPeers()
+                if (wireless && savedSet().contains(i.endpointName)) {
+                  nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept " + it.message) }
+                  return
+                }""")
 
           # X button also for typed text; it clears whatever is attached
           rep('if (input.text.isBlank()) clear() else arm()', 'clear()')
