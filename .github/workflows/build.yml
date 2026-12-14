@@ -1488,6 +1488,130 @@ jobs:
           open(p, 'w', encoding='utf-8').write(s)
           print("NFC reader patch applied successfully")
           PY
+      
+      - name: Add NFC cold-start fallback
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("app/src/main/AndroidManifest.xml")
+          s = manifest.read_text(encoding="utf-8")
+
+          if "android.nfc.action.TECH_DISCOVERED" not in s:
+              marker = '              </activity>\n              <service android:name=".FlowService"'
+              addition = '''                <intent-filter>
+                  <action android:name="android.nfc.action.TECH_DISCOVERED"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                </intent-filter>
+                <meta-data android:name="android.nfc.action.TECH_DISCOVERED"
+                  android:resource="@xml/nfc_tech_filter"/>
+              </activity>
+              <service android:name=".FlowService"'''
+
+              if marker not in s:
+                  raise SystemExit("Could not find activity location in manifest")
+
+              s = s.replace(marker, addition, 1)
+              manifest.write_text(s, encoding="utf-8")
+
+          xml = Path("app/src/main/res/xml/nfc_tech_filter.xml")
+          xml.parent.mkdir(parents=True, exist_ok=True)
+          xml.write_text(
+              '''<resources>
+                <tech-list>
+                  <tech>android.nfc.tech.IsoDep</tech>
+                </tech-list>
+              </resources>''',
+              encoding="utf-8"
+          )
+
+          p = Path("app/src/main/java/com/tapdrop/MainActivity.kt")
+          s = p.read_text(encoding="utf-8")
+
+          marker = '            @Suppress("DEPRECATION")\n            private fun shared(i: Intent, cold: Boolean) {'
+
+          helper = '''
+          private fun readColdTag(tag: Tag) {
+              val iso = IsoDep.get(tag) ?: return
+
+              Thread {
+                  var received: String? = null
+
+                  try {
+                      iso.connect()
+                      iso.timeout = 3000
+
+                      val command = byteArrayOf(
+                          0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+                          0xF0.toByte(), 0x54, 0x41, 0x50,
+                          0x53, 0x48, 0x52, 0x00
+                      )
+
+                      val response = iso.transceive(command)
+
+                      if (response.size > 2 &&
+                          response[response.size - 2] == 0x90.toByte() &&
+                          response[response.size - 1] == 0x00.toByte()) {
+                          received = String(response, 0, response.size - 2)
+                      }
+                  } catch (e: Exception) {
+                      android.util.Log.e("TapShare", "Cold-start NFC read failed", e)
+                  } finally {
+                      try { iso.close() } catch (e: Exception) {}
+                  }
+
+                  runOnUiThread {
+                      val token = received
+                      if (token.isNullOrBlank()) {
+                          say("Couldn't read the tap. Hold the phones together and try again")
+                          return@runOnUiThread
+                      }
+
+                      if (token.startsWith("F")) {
+                          flowTap(token.drop(1), true)
+                      } else if (!busy) {
+                          setTab(false)
+                          clear()
+                          show(null, "Receiving…")
+                          busy = true
+                          openFromRipple()
+                          find(token)
+
+                          val n = attempt
+                          card.postDelayed({
+                              if (n == attempt && busy && meta == null &&
+                                  incoming == null && reveal == null) retry()
+                          }, 12000)
+                      }
+                  }
+              }.start()
+          }
+
+          '''
+
+          if "private fun readColdTag(tag: Tag)" not in s:
+              if marker not in s:
+                  raise SystemExit("Could not find shared() function")
+              s = s.replace(marker, helper + marker, 1)
+
+          branch = '''              if (i.action == NfcAdapter.ACTION_TECH_DISCOVERED) {
+                  @Suppress("DEPRECATION")
+                  val tag = i.getParcelableExtra(NfcAdapter.EXTRA_TAG) as? Tag
+                  if (tag != null) readColdTag(tag)
+                  return
+              }
+
+          '''
+
+          if "i.action == NfcAdapter.ACTION_TECH_DISCOVERED" not in s:
+              marker = '              if (i.action == NfcAdapter.ACTION_NDEF_DISCOVERED) {'
+              if marker not in s:
+                  raise SystemExit("Could not find NDEF handling in shared()")
+              s = s.replace(marker, branch + marker, 1)
+
+          p.write_text(s, encoding="utf-8")
+          print("NFC cold-start fallback added successfully")
+          PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
