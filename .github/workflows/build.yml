@@ -1365,6 +1365,7 @@ jobs:
           }
           EOF
       - run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/patch.py -o patch.py && python3 patch.py
+      - run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/lan_patch.py -o lan_patch.py && python3 lan_patch.py
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
