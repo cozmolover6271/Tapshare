@@ -1664,7 +1664,7 @@ jobs:
               open(p, 'w', encoding='utf-8').write(s)
           print('patch done')
           PY
-          - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
+      - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
         env:
