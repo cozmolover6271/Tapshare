@@ -1522,7 +1522,149 @@ jobs:
           open(p, 'w', encoding='utf-8').write(s)
           print('flow tap patch applied')
           PY
-      - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
+      - name: X button, connect loader, keep file on tab switch, hold to save, crash fixes
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          tok = 'app/src/main/java/com/tapdrop/TokenService.kt'
+          files = {main: open(main, encoding='utf-8').read(), tok: open(tok, encoding='utf-8').read()}
+
+          def rep(path, old, new):
+              s = files[path]
+              if s.count(old) != 1:
+                  print('WARN: skipped (found %d times): %s' % (s.count(old), old[:70]))
+                  return
+              files[path] = s.replace(old, new)
+
+          # ---------- Crash fixes ----------
+          # A short NFC SELECT (e.g. from a payment terminal or any reader) made apdu[5] throw and kill the app.
+          rep(tok, 'tagMode = apdu[5] == 0xD2.toByte()', 'tagMode = apdu.size > 5 && apdu[5] == 0xD2.toByte()')
+          rep(tok, 'override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray {',
+              """override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray =
+              try { handle(apdu) } catch (e: Throwable) { no }
+
+            private fun handle(apdu: ByteArray): ByteArray {""")
+
+          # The NFC reader swaps modes every half second in Flow mode, so one NFC hiccup must not take the app down.
+          rep(main, 'private fun reader() {', """private fun reader() { try { readerInner() } catch (e: Throwable) {} }
+
+          private fun readerInner() {""")
+          rep(main, 'nfc?.disableReaderMode(this)}', 'try { nfc?.disableReaderMode(this) } catch (e: Throwable) {} }')
+
+          # If it still crashes, save the error so it shows in Settings
+          rep(main, 'lastName = prefs.getString("last", null)', """lastName = prefs.getString("last", null)
+          val oldHandler = Thread.getDefaultUncaughtExceptionHandler()
+          Thread.setDefaultUncaughtExceptionHandler { t, ex ->
+            try { prefs.edit().putString("crash", android.util.Log.getStackTraceString(ex).take(1500)).commit() } catch (x: Throwable) {}
+            oldHandler?.uncaughtException(t, ex)
+          }""")
+          rep(main, 'section("About",', """prefs.getString("crash", null)?.let { c ->
+            section("Last crash", row(c.take(400), "Tap to clear", null) { prefs.edit().remove("crash").apply(); renderSettings() })
+          }
+          section("About",""")
+
+          # ---------- X button next to the file ----------
+          rep(main, 'private var incoming: Payload? = null', """private var incoming: Payload? = null
+          private lateinit var dropBtn: TextView""")
+          rep(main, 'card.addView(picture); card.addView(label)', """dropBtn = icon("✕") { dropFile() }
+              dropBtn.visibility = View.GONE
+              card.addView(dropBtn, LinearLayout.LayoutParams(dp(40), dp(40)).apply { gravity = Gravity.END })
+              card.addView(picture); card.addView(label)""")
+          rep(main, 'label.text = words\n', 'label.text = words; dropBtn.visibility = if (file != null) View.VISIBLE else View.GONE\n')
+
+          # ---------- Keep the file when switching tabs ----------
+          rep(main, 'disarm(); wireless = w;', 'val keepFile = file; val keepText = input.text.toString()\n              disarm(); wireless = w;')
+          rep(main, 'if (w) startWireless() else say("Ready")', """if (w) startWireless() else say("Ready")
+              if (keepText.isNotBlank()) input.setText(keepText)
+              if (keepFile != null) pick(keepFile)
+              else if (keepText.isNotBlank()) {
+                if (wireless) show(null, keepText + "\\nSwipe up to send") else { show(null, "Message ready"); arm() }
+              }""")
+
+          # ---------- Loader, long-press to save, helpers ----------
+          rep(main, 'say("Connecting to ${pretty(air[e])}…")', 'say("Connecting to ${pretty(air[e])}…"); dialing = e; showPeers()')
+          rep(main, 'if (it.message?.contains("8003") != true) say("Couldn\'t connect: ${it.message}. Press Reconnect")',
+              'if (it.message?.contains("8003") != true) say("Couldn\'t connect: ${it.message}. Press Reconnect")\n                dialing = null; showPeers()')
+          rep(main, 'if (!r.status.isSuccess) {', 'dialing = null\n                if (!r.status.isSuccess) {\n                  showPeers()')
+          rep(main, 'say("Looking for the phone you tapped…")', 'say("Looking for the phone you tapped…"); showPeers()')
+          rep(main, 'handler.postDelayed(this, 5000)', 'if (dialing != null) showPeers()\n                handler.postDelayed(this, 5000)')
+          rep(main, 'peers.addView(item, LinearLayout.LayoutParams(dp(96), -2))', """item.setOnLongClickListener { saveRequest(e); true }
+                if (savedSet().contains(name)) item.addView(role(TextView(this).apply { text = "★ saved"; textSize = 11f; gravity = Gravity.CENTER }, "muted"))
+                val d = if (connecting()) dialing else null
+                if (e == d || (tapTarget != null && name.endsWith("#$tapTarget")))
+                  item.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    isIndeterminate = true; indeterminateTintList = ColorStateList.valueOf(pal.pri)
+                  }, LinearLayout.LayoutParams(dp(64), dp(4)).apply { topMargin = dp(6) })
+                peers.addView(item, LinearLayout.LayoutParams(dp(96), -2))""")
+          rep(main, '(i.endpointName != lastName || !trust)', '((i.endpointName != lastName && !savedSet().contains(i.endpointName)) || !trust)')
+          rep(main, 'if (s == "ping") return', """if (s == "ping") return
+                  if (s == "save?") { askSave(e); return }
+                  if (s == "saved") { names[e]?.let { savePhone(it); showPeers(); say("Saved ${pretty(it)}") }; return }
+                  if (s == "nosave") { say("${pretty(names[e])} declined saving"); return }""")
+          rep(main, 'private fun showPeers() {', """private var dialing: String? = null
+            private fun savedSet(): Set<String> = prefs.getStringSet("savedphones", emptySet())!!.toSet()
+            private fun savePhone(n: String) { prefs.edit().putStringSet("savedphones", savedSet() + n).apply() }
+
+            private fun dropFile() {
+              file = null; open = null
+              if (input.text.isBlank()) clear() else arm()
+            }
+
+            private fun saveRequest(e: String) {
+              val n = names[e] ?: air[e] ?: return
+              if (e != peer) return say("Connect to ${pretty(n)} first, then hold to save")
+              if (savedSet().contains(n)) return say("${pretty(n)} is already saved")
+              buzz()
+              nearby.sendPayload(e, Payload.fromBytes("save?".toByteArray()))
+              say("Waiting for ${pretty(n)} to approve saving…")
+            }
+
+            // Shown on the phone being saved: hold the button for 2 seconds to approve.
+            private fun askSave(e: String) {
+              val n = names[e] ?: return
+              val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000; progressTintList = ColorStateList.valueOf(pal.pri)
+              }
+              val hold = button("Hold 2 seconds to let ${pretty(n)} save this phone", "filled") {}
+              val no = button("Decline", "tonal") {
+                devices.removeAllViews(); nearby.sendPayload(e, Payload.fromBytes("nosave".toByteArray()))
+              }
+              var anim: android.animation.ValueAnimator? = null
+              hold.setOnTouchListener { v, ev ->
+                when (ev.action) {
+                  MotionEvent.ACTION_DOWN -> {
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    anim = android.animation.ValueAnimator.ofInt(0, 1000).apply {
+                      duration = 2000
+                      addUpdateListener { bar.progress = it.animatedValue as Int }
+                      addListener(object : android.animation.AnimatorListenerAdapter() {
+                        var stopped = false
+                        override fun onAnimationCancel(a: android.animation.Animator) { stopped = true }
+                        override fun onAnimationEnd(a: android.animation.Animator) {
+                          if (stopped) return
+                          savePhone(n); buzz(); devices.removeAllViews(); showPeers()
+                          nearby.sendPayload(e, Payload.fromBytes("saved".toByteArray()))
+                          say("Saved ${pretty(n)}")
+                        }
+                      })
+                      start()
+                    }
+                  }
+                  MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { anim?.cancel(); bar.progress = 0 }
+                }
+                true
+              }
+              devices.addView(hold); devices.addView(bar, LinearLayout.LayoutParams(-1, dp(6))); devices.addView(no)
+              say("${pretty(n)} wants to save this phone")
+            }
+
+            private fun showPeers() {""")
+
+          for p, s in files.items():
+              open(p, 'w', encoding='utf-8').write(s)
+          print('patch done')
+          PY
+          - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
         env:
