@@ -12,8 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: pip install pyinstaller
-      - run: pyinstaller --onefile --name TapShare tapshare_pc.py
+      - run: pip install pyinstaller pywebview
+      - run: pyinstaller --onefile --noconsole --name TapShare tapshare_pc.py
       - name: Publish to the fixed pc-latest release
         env:
           GH_TOKEN: ${{ github.token }}
