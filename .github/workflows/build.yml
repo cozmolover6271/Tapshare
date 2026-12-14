@@ -1734,6 +1734,64 @@ jobs:
           open(main, 'w', encoding='utf-8').write(s)
           print('second pass done')
           PY
+      - name: Third pass fixes
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(main, encoding='utf-8').read()
+
+          def rep(old, new, many=False):
+              global s
+              n = s.count(old)
+              if n == 0 or (n > 1 and not many):
+                  print('WARN: skipped (found %d times): %s' % (n, old[:70]))
+                  return
+              s = s.replace(old, new)
+
+          # Long-press opens a menu instead of sending the save request straight away
+          rep('item.setOnLongClickListener { saveRequest(ep); true }', 'item.setOnLongClickListener { phoneMenu(ep, item); true }')
+          rep('private fun showPeersInner() {', """private fun phoneMenu(e: String, anchor: View) {
+            val n = names[e] ?: air[e] ?: return
+            val isSaved = savedSet().contains(n)
+            val m = android.widget.PopupMenu(this, anchor)
+            m.menu.add(0, 1, 0, "Connect")
+            m.menu.add(0, 2, 1, if (isSaved) "Forget this phone" else "Save this phone")
+            m.setOnMenuItemClickListener {
+              if (it.itemId == 1) dial(e, true)
+              else if (isSaved) {
+                prefs.edit().putStringSet("savedphones", savedSet() - n).apply()
+                say("Forgot " + pretty(n)); showPeers()
+              } else saveRequest(e)
+              true
+            }
+            m.show()
+          }
+
+          private fun showPeersInner() {""")
+
+          # Loading bar on BOTH phones (the phone being connected to now shows it too)
+          rep('val dn = d?.let { pretty(air[it]) }', 'val dn = d?.let { pretty(air[it] ?: names[it]) }')
+          rep('names[e] = i.endpointName', 'names[e] = i.endpointName; dialing = e; connectingAt = SystemClock.uptimeMillis(); showPeers()')
+
+          # X button also for typed text; it clears whatever is attached
+          rep('if (input.text.isBlank()) clear() else arm()', 'clear()')
+          rep('dropBtn.visibility = if (file != null) View.VISIBLE else View.GONE',
+              'dropBtn.visibility = if (file != null || input.text.isNotBlank()) View.VISIBLE else View.GONE', True)
+          rep('setContentView(root)', """setContentView(root)
+              input.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {
+                  dropBtn.visibility = if (file != null || !t.isNullOrBlank()) View.VISIBLE else View.GONE
+                }
+                override fun afterTextChanged(t: android.text.Editable?) {}
+              })""")
+
+          # Tell people they can hold a phone to save it
+          rep('The link stays alive and reconnects by itself.', 'The link stays alive and reconnects by itself. Hold a phone below to save it, so it connects without asking next time.')
+
+          open(main, 'w', encoding='utf-8').write(s)
+          print('third pass done')
+          PY
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
