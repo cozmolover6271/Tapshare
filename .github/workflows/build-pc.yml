@@ -1,0 +1,20 @@
+name: Build TapShare PC
+on:
+  workflow_dispatch:
+  push:
+    paths: ['tapshare_pc.py', '.github/workflows/build-pc.yml']
+permissions:
+  contents: write
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pyinstaller
+      - run: pyinstaller --onefile --name TapShare tapshare_pc.py
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create pc-${{ github.run_number }} dist/TapShare.exe --repo "$env:GITHUB_REPOSITORY" --title "TapShare PC ${{ github.run_number }}" --notes "Double-click TapShare.exe"
