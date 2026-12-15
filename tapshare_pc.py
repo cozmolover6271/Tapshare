@@ -7,6 +7,7 @@ VERSION = 'vDEV'
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 DPORT, KEY, ID, NAME = 8766, secrets.token_hex(4), secrets.token_hex(4), socket.gethostname()
 peers, files, remotes, lock = {}, {}, {}, threading.Lock()
+last_pc = [time.time()]  # last time this computer's own window/tab polled (used to quit when it is closed)
 TMP = os.path.join(tempfile.gettempdir(), 'tapshare')
 os.makedirs(TMP, exist_ok=True)
 for _f in os.listdir(TMP):
@@ -120,8 +121,12 @@ class H(BaseHTTPRequestHandler):
                 now = time.time()
                 me = peers.setdefault(q['id'], {'items': []})
                 me.update(seen=now, name=q.get('name', 'Device'))
-                # the PC's own window reports itself as "PC"; show the real computer name to other devices
-                others = [{'id': i, 'name': NAME if p['name'] == 'PC' else p['name'], 'kind': 'phone' if p['name'] == 'Phone' else 'pc'} for i, p in peers.items() if i != q['id'] and now - p['seen'] < 5]
+                if me['name'] == 'PC': last_pc[0] = now
+                # this computer's own windows/tabs are never shown to itself; phones see ONE entry for it, under its real name
+                others = [{'id': i, 'name': p['name'], 'kind': 'phone'} for i, p in peers.items() if i != q['id'] and p['name'] != 'PC' and now - p['seen'] < 5]
+                pcs = [(p['seen'], i) for i, p in peers.items() if i != q['id'] and p['name'] == 'PC' and now - p['seen'] < 5]
+                if me['name'] != 'PC' and pcs:
+                    others.insert(0, {'id': max(pcs)[1], 'name': NAME, 'kind': 'pc'})
                 others += [{'id': 'r:' + i, 'name': r['name'], 'kind': r['kind']} for i, r in remotes.items() if now - r['seen'] < 7]
                 items, me['items'] = me['items'], []
             return self.reply(json.dumps({'peers': others, 'items': items}).encode(), 'application/json')
@@ -244,8 +249,37 @@ def listen():
             with lock: remotes[m['id']] = {'name': m['name'], 'ip': ip, 'port': int(m['port']), 'kind': m.get('kind', 'pc'), 'seen': time.time()}
         except (ValueError, KeyError, TypeError): pass
 
+INFO = {'url': ''}
+
+def single_instance():
+    """Only one TapShare per computer. A second launch just opens the first one's page and exits."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(('127.0.0.1', 8767)); s.listen(5)
+    except OSError:
+        try:
+            c = socket.create_connection(('127.0.0.1', 8767), timeout=2)
+            url = c.recv(512).decode(); c.close()
+            if url: webbrowser.open(url)
+        except OSError: pass
+        sys.exit(0)
+    def serve():
+        while True:
+            try:
+                c, _ = s.accept(); c.sendall(INFO['url'].encode()); c.close()
+            except OSError: pass
+    threading.Thread(target=serve, daemon=True).start()
+    return s
+
+def watchdog():
+    """Browser mode has no window to close, so quit when the tab has been gone for 3 minutes."""
+    while True:
+        time.sleep(5)
+        if time.time() - last_pc[0] > 180: os._exit(0)
+
 if __name__ == '__main__':
     multiprocessing.freeze_support()  # stops the packaged .exe from re-launching itself and creating duplicate copies
+    _guard = single_instance()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(('10.255.255.255', 1))
@@ -265,9 +299,11 @@ if __name__ == '__main__':
     threading.Thread(target=beacon, args=(ip,), daemon=True).start()
     print(f'\nOther PCs running TapShare appear automatically.\nPhone link:  {URL}\nClose this window to stop.\n')
     local = f'http://127.0.0.1:{PORT}/?k={KEY}'
+    INFO['url'] = local
     try:
         import webview
     except ImportError:  # running the .py without pywebview installed
+        threading.Thread(target=watchdog, daemon=True).start()
         webbrowser.open(local)
         server.serve_forever()
     else:
@@ -277,10 +313,12 @@ if __name__ == '__main__':
             webview.create_window('TapShare ' + VERSION, local, width=480, height=820, min_size=(380, 600),
                                   background_color='#120e24', text_select=True)
             webview.start()
-        except Exception as err:  # no app window possible (e.g. WebView2 missing): use the browser, keep running
+            os._exit(0)  # window closed: end every thread and process of this app
+        except Exception as err:  # no app window possible (e.g. WebView2 missing): use the browser, quit when the tab closes
             try:
                 open(os.path.join(TMP, 'window-error.txt'), 'w').write(repr(err))
             except OSError:
                 pass
+            threading.Thread(target=watchdog, daemon=True).start()
             webbrowser.open(local)
             threading.Event().wait()
