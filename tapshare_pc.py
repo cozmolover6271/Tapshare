@@ -9,7 +9,22 @@ DPORT, KEY, ID, NAME = 8766, secrets.token_hex(4), secrets.token_hex(4), socket.
 HOST, STARTED = str(uuid.getnode()), time.time()  # HOST is the same for every copy on this computer
 peers, files, remotes, lock = {}, {}, {}, threading.Lock()
 approved, pending, answers = set(), {}, []  # approval is kept in memory only, so it is asked again every run
+events, saving = [], set()  # events: join/leave notices for our window; saving: devices we asked to be saved by
 last_pc = [time.time()]  # last time this computer's own window/tab polled (used to quit when it is closed)
+CONF = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'TapShare')
+SAVED_FILE = os.path.join(CONF, 'saved.json')
+try:
+    os.makedirs(CONF, exist_ok=True)
+    with open(SAVED_FILE, encoding='utf-8') as _fh: saved = json.load(_fh)
+    if not isinstance(saved, dict): saved = {}
+except (OSError, ValueError):
+    saved = {}  # saved devices: {computer id: name}. These connect without asking.
+
+def persist():
+    try:
+        with open(SAVED_FILE, 'w', encoding='utf-8') as fh: json.dump(saved, fh)
+    except OSError:
+        pass
 TMP = os.path.join(tempfile.gettempdir(), 'tapshare')
 os.makedirs(TMP, exist_ok=True)
 for _f in os.listdir(TMP):
@@ -40,18 +55,38 @@ dialog{border:0;border-radius:28px;background:var(--card);color:var(--ink);paddi
 dialog p{color:var(--ink);margin-bottom:16px}
 dialog::backdrop{background:#000b}textarea{box-sizing:border-box;width:100%;border:0;border-radius:16px;padding:12px;background:var(--bg);color:var(--ink);font:inherit;resize:none;margin-bottom:12px}
 dialog button{border:0;border-radius:24px;padding:12px 22px;background:var(--pri);color:#fff;font:600 15px inherit}
+h1{display:flex;align-items:center;gap:8px}
+#lkb{background:none;border:0;color:var(--mute);font-size:22px;cursor:pointer;padding:0 4px;transition:transform .2s}
+#lkb.up{transform:rotate(180deg)}
+#lk{display:flex;flex-direction:column;gap:8px;background:var(--card);border-radius:16px;padding:12px 14px}
+#lk[hidden]{display:none}
+#lkurl{color:var(--ink);font-size:14px;user-select:all;overflow-wrap:anywhere}
+#lkc{align-self:flex-start;border:0;border-radius:20px;padding:8px 16px;background:var(--pri);color:#fff;font-weight:600;font-size:14px;cursor:pointer}
+.peer{position:relative}
+.peer .dx{position:absolute;top:-4px;right:6px;width:22px;height:22px;border-radius:50%;background:#000c;color:#fff;font-style:normal;font-size:12px;line-height:22px;text-align:center;cursor:pointer}
+#ctx{position:fixed;z-index:9;display:flex;flex-direction:column;background:var(--card);border-radius:16px;padding:6px;box-shadow:0 8px 24px #000a}
+#ctx[hidden]{display:none}
+#ctx button{background:none;border:0;color:var(--ink);text-align:left;padding:10px 16px;font-size:15px;border-radius:10px;cursor:pointer}
+#ctx button:hover{background:var(--bg)}
+#hold{position:relative;overflow:hidden;user-select:none;touch-action:none}
+#hold::before{content:"";position:absolute;left:0;top:0;bottom:0;width:0;background:#fff5}
+#hold.fill::before{width:100%;transition:width 2s linear}
+#hold[hidden],#allow[hidden]{display:none}
 </style>
-<main><h1>TapShare <small style="font-size:14px;color:var(--mute)">%%VER%%</small></h1><p id="status">Looking for other devices…  Phone link: %%URL%%</p>
+<main><h1>TapShare <small style="font-size:14px;color:var(--mute)">%%VER%%</small><button id="lkb" aria-label="Phone link" aria-expanded="false">▾</button></h1>
+<div id="lk" hidden><p>Open this link on your phone (same Wi-Fi):</p><p id="lkurl">%%URL%%</p><button id="lkc">Copy link</button></div>
+<p id="status">Looking for other devices…</p>
 <div id="peers"></div><div id="card"></div></main>
+<div id="ctx" hidden></div>
 <div id="ui"><menu><button id="bf">File</button><button id="bt">Text</button></menu><button class="fab" aria-label="Add">+</button></div>
 <input type="file" id="pick" hidden>
 <dialog id="box"><form method="dialog"><textarea id="msg" rows="5" aria-label="Message" placeholder="Type a message"></textarea><button value="ok">Add</button> <button value="no">Cancel</button></form></dialog>
-<dialog id="ask"><form method="dialog"><p id="asktxt"></p><button value="ok">Allow</button> <button value="no">Deny</button></form></dialog>
+<dialog id="ask"><form method="dialog"><p id="asktxt"></p><button id="allow" value="ok">Allow</button><button id="hold" type="button" hidden>Hold 2 sec to save</button> <button value="no">Deny</button></form></dialog>
 <script>
 const $=s=>document.querySelector(s),card=$('#card'),key=new URLSearchParams(location.search).get('k');
 const id=Math.random().toString(36).slice(2),name=/Android|iPhone/.test(navigator.userAgent)?'Phone':'PC';
 let item=null,to=null,busy=false,queue=[],asks=[],asking=false,sending=false,cancelled=false,ctl=null;
-const conn={},kinds={},names={},waits={};
+const conn={},kinds={},names={},waits={},held={},tried={};
 const spin=()=>{const x=$('#x');if(x)x.classList.toggle('spin',sending)};
 const ready=p=>!p.startsWith('r:')||kinds[p]!=='pc'||!!conn[p];
 const say=t=>$('#status').textContent=t;
@@ -86,22 +121,55 @@ async function connect(pid,pname){
   return await w
 }
 async function pickPeer(p){
-  to=p.id;
+  to=p.id;held[p.id]=false;
   try{await connect(p.id,p.name)}catch(e){to=null;say(e)}
 }
+async function disconnect(p){
+  held[p.id]=true;delete conn[p.id];if(to===p.id)to=null;say('Disconnected from '+p.name);
+  try{await fetch('/disconnect?'+new URLSearchParams({k:key,to:p.id}),{method:'POST'})}catch{}
+}
+async function saveDev(p){
+  say('Asking '+p.name+' to save this computer…');
+  try{
+    const r=await fetch('/save?'+new URLSearchParams({k:key,to:p.id,id}),{method:'POST'});
+    if(!r.ok){const t=await r.text();say(t.length<90?t:'Could not ask that device')}
+  }catch{say('Could not reach that device')}
+}
+async function forget(p){
+  try{await fetch('/forget?'+new URLSearchParams({k:key,host:p.host}),{method:'POST'})}catch{}
+  say('Removed '+p.name+' from saved devices')
+}
+function openMenu(e,p){
+  e.preventDefault();
+  if(!p.id.startsWith('r:')||p.kind!=='pc'||!p.host)return;
+  const m=$('#ctx');m.replaceChildren();
+  const add=(t,f)=>m.appendChild(Object.assign(document.createElement('button'),{textContent:t,onclick:()=>{m.hidden=true;f()}}));
+  if(p.saved)add('Forget device',()=>forget(p));else add('Save device',()=>saveDev(p));
+  m.style.left=Math.min(e.clientX,innerWidth-190)+'px';m.style.top=Math.min(e.clientY,innerHeight-70)+'px';m.hidden=false
+}
+document.addEventListener('click',e=>{if(!e.target.closest('#ctx'))$('#ctx').hidden=true});
+$('#lkb').onclick=()=>{const h=$('#lk').hidden=!$('#lk').hidden;$('#lkb').classList.toggle('up',!h);$('#lkb').setAttribute('aria-expanded',String(!h))};
+$('#lkc').onclick=()=>{const a=document.createElement('textarea');a.value=$('#lkurl').textContent;document.body.append(a);a.select();document.execCommand('copy');a.remove();say('Link copied')};
+let ht=null;
+function holdEnd(){clearTimeout(ht);ht=null;$('#hold').classList.remove('fill')}
+$('#hold').onpointerdown=e=>{e.preventDefault();holdEnd();$('#hold').classList.add('fill');ht=setTimeout(()=>{holdEnd();$('#ask').close('ok')},2000)};
+['onpointerup','onpointerleave','onpointercancel'].forEach(k=>{$('#hold')[k]=holdEnd});
 function xclick(){
   if(sending){cancelled=true;if(ctl)ctl.abort();const w=waits[to];if(w){delete waits[to];w(false)};return}
   item=null;show();say('Removed')
 }
 function nextAsk(){
   if(asking||!asks.length)return;
-  asking=true;const r=asks.shift();
-  $('#asktxt').textContent=r.name+' wants to connect and send you files.';
+  asking=true;const r=asks.shift(),sv=r.kind==='save';
+  $('#asktxt').textContent=sv?r.name+' wants to be saved. Saved computers connect to each other without asking. Hold the button for 2 seconds to allow.':r.name+' wants to connect and send you files.';
+  $('#allow').hidden=sv;$('#hold').hidden=!sv;holdEnd();
+  $('#ask').returnValue='';
   $('#ask').onclose=async()=>{
+    holdEnd();
     const yes=$('#ask').returnValue==='ok'?1:0;
-    if(yes){conn['r:'+r.from]=true;to='r:'+r.from}
+    if(yes&&!sv){conn['r:'+r.from]=true;to='r:'+r.from;held['r:'+r.from]=false}
     try{await fetch('/answer?'+new URLSearchParams({k:key,rid:r.id,ok:yes}),{method:'POST'})}catch{}
-    say(yes?'Allowed '+r.name:'Denied '+r.name);asking=false;nextAsk()
+    say(sv?(yes?'Saved '+r.name+' ✓':'Did not save '+r.name):(yes?'Allowed ':'Denied ')+r.name);asking=false;nextAsk()
   };
   $('#ask').showModal()
 }
@@ -137,9 +205,29 @@ async function poll(){
     const d=await(await fetch('/poll?'+new URLSearchParams({k:key,id,name}))).json();
     d.peers.forEach(p=>{kinds[p.id]=p.kind;names[p.id]=p.name});
     if(!d.peers.some(p=>p.id===to))to=d.peers.length===1?d.peers[0].id:null;
-    d.answers.forEach(a=>{const pid='r:'+a.id;conn[pid]=a.ok;if(!a.ok&&to===pid)to=null;const w=waits[pid];if(w){delete waits[pid];w(a.ok)}say(a.ok?'Connected to '+a.name+' ✓':a.name+' said no')});
+    d.answers.forEach(a=>{
+      if(a.saved){say(a.ok?'Saved '+a.name+' ✓':a.name+' did not allow saving');return}
+      const pid='r:'+a.id;conn[pid]=a.ok;if(!a.ok&&to===pid)to=null;const w=waits[pid];if(w){delete waits[pid];w(a.ok)}
+      say(a.ok?'Connected to '+a.name+' ✓':a.name+' said no')
+    });
+    d.events.forEach(ev=>{
+      const pid='r:'+ev.id;
+      if(ev.t==='join'){conn[pid]=true;held[pid]=false;say(ev.name+' connected ✓')}
+      else if(ev.t==='bye'){delete conn[pid];held[pid]=true;if(to===pid)to=null;say(ev.name+' disconnected')}
+      else if(ev.t==='unsaved')say(ev.name+' removed this computer from its saved devices')
+    });
     asks.push(...d.requests);nextAsk();
-    $('#peers').replaceChildren(...d.peers.map(p=>{const b=document.createElement('button');b.className='peer'+(p.id===to&&ready(p.id)?' on':'');b.innerHTML='<span>'+(p.kind==='phone'?'📱':'💻')+'</span>';b.append(p.name+(conn[p.id]?' ✓':''));b.onclick=()=>pickPeer(p);return b}));
+    d.peers.forEach(p=>{
+      if(p.saved&&p.kind==='pc'&&p.id.startsWith('r:')&&!conn[p.id]&&!held[p.id]&&!(tried[p.id]>Date.now()-15000)){tried[p.id]=Date.now();connect(p.id,p.name).catch(()=>{})}
+    });
+    $('#peers').replaceChildren(...d.peers.map(p=>{
+      const b=document.createElement('button');
+      b.className='peer'+(p.id===to&&ready(p.id)?' on':'');
+      b.innerHTML='<span>'+(p.kind==='phone'?'📱':'💻')+'</span>';
+      if(conn[p.id]&&p.id.startsWith('r:')){const x=document.createElement('i');x.className='dx';x.title='Disconnect';x.textContent='✕';x.onclick=e=>{e.stopPropagation();disconnect(p)};b.append(x)}
+      b.append(p.name+(conn[p.id]?' ✓':'')+(p.saved?' ★':''));
+      b.onclick=()=>pickPeer(p);b.oncontextmenu=e=>openMenu(e,p);return b
+    }));
     queue.push(...d.items);
     if(queue.length&&!busy){busy=true;await arrive(queue.shift());busy=false}
   }catch{busy=false;say('Lost the PC. Is TapShare still running?')}
@@ -189,18 +277,21 @@ class H(BaseHTTPRequestHandler):
                 for i, r in remotes.items():
                     if now - r['seen'] < 7 and (r['ip'] not in best or r['started'] > remotes[best[r['ip']]]['started']):
                         best[r['ip']] = i
-                others += [{'id': 'r:' + i, 'name': remotes[i]['name'], 'kind': remotes[i]['kind']} for i in best.values()]
+                others += [{'id': 'r:' + i, 'name': remotes[i]['name'], 'kind': remotes[i]['kind'], 'host': remotes[i].get('host', ''),
+                            'saved': bool(remotes[i].get('host')) and remotes[i]['host'] in saved} for i in best.values()]
                 items, me['items'] = me['items'], []
                 mine = [a for a in answers if a['by'] == q['id']]
                 answers[:] = [a for a in answers if a['by'] != q['id']]
-                reqs = []
+                reqs, evs = [], []
                 if me['name'] == 'PC':
                     for r in pending.values():
                         if not r['shown']:
                             r['shown'] = True
-                            reqs.append({'id': r['id'], 'name': r['name'], 'from': r['from']})
-            out = {'peers': others, 'items': items, 'requests': reqs,
-                   'answers': [{'id': a['id'], 'name': a['name'], 'ok': a['ok']} for a in mine]}
+                            reqs.append({'id': r['id'], 'name': r['name'], 'from': r['from'], 'kind': r['kind']})
+                    evs = events[:]
+                    events.clear()
+            out = {'peers': others, 'items': items, 'requests': reqs, 'events': evs,
+                   'answers': [{'id': a['id'], 'name': a['name'], 'ok': a['ok'], 'saved': a.get('saved', False)} for a in mine]}
             return self.reply(json.dumps(out).encode(), 'application/json')
         f = files.get(path.rsplit('/', 1)[-1])
         if not f:
@@ -269,15 +360,88 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         path, q, ok = self.query()
         size = int(self.headers.get('Content-Length', 0))
-        if size > 4_000_000_000 or not (path in ('/inbox', '/request', '/reply') or (ok and path in ('/send', '/connect', '/answer'))):
+        open_paths = ('/inbox', '/request', '/reply', '/saveask', '/savereply', '/bye', '/unsaveme')
+        key_paths = ('/send', '/connect', '/answer', '/save', '/forget', '/disconnect')
+        if size > 4_000_000_000 or not (path in open_paths or (ok and path in key_paths)):
             return self.reply(b'No', 'text/plain', 400)
-        if path == '/request':  # another computer asks to connect to us: shown as a popup in our window
-            fr = q.get('from', '')
+        if path in ('/request', '/saveask'):  # another computer asks to connect to us, or to be saved by us
+            fr, host, kind = q.get('from', ''), q.get('host', ''), 'save' if path == '/saveask' else 'connect'
+            base = {'from': fr, 'by': q.get('by', ''), 'name': q.get('name', 'A computer'), 'host': host,
+                    'ip': self.client_address[0], 'port': int(q.get('port') or 0), 'kind': kind}
+            if kind == 'connect' and host and host in saved:  # a saved device connects without any popup
+                with lock:
+                    approved.add(fr)
+                    events.append({'t': 'join', 'id': fr, 'name': base['name']})
+                notify(base, True)
+                return self.reply(b'ok', 'text/plain')
             with lock:
-                for k in [k for k, v in pending.items() if v['from'] == fr]: del pending[k]
+                for k in [k for k, v in pending.items() if v['from'] == fr and v['kind'] == kind]: del pending[k]
                 rid = secrets.token_hex(4)
-                pending[rid] = {'id': rid, 'from': fr, 'by': q.get('by', ''), 'name': q.get('name', 'A computer'),
-                                'ip': self.client_address[0], 'port': int(q.get('port') or 0), 'shown': False}
+                pending[rid] = {**base, 'id': rid, 'shown': False}
+            return self.reply(b'ok', 'text/plain')
+        if path == '/savereply':  # the other computer answered our "save this device" request
+            ok_ = q.get('ok') == '1'
+            with lock:
+                if q.get('from', '') not in saving:
+                    return self.reply(b'No', 'text/plain', 400)
+                saving.discard(q.get('from', ''))
+                if ok_ and q.get('host'):
+                    saved[q['host']] = q.get('name', 'Device'); persist()
+                answers.append({'by': q.get('by', ''), 'id': q.get('from', ''), 'name': q.get('name', 'Device'), 'ok': ok_, 'saved': True})
+            return self.reply(b'ok', 'text/plain')
+        if path == '/bye':  # the other computer disconnected from us
+            with lock:
+                approved.discard(q.get('from', ''))
+                events.append({'t': 'bye', 'id': q.get('from', ''), 'name': q.get('name', 'Device')})
+            return self.reply(b'ok', 'text/plain')
+        if path == '/unsaveme':  # the other computer removed us from its saved devices, so we remove it too
+            with lock:
+                gone = saved.pop(q.get('host', ''), None)
+                if gone is not None:
+                    persist()
+                    events.append({'t': 'unsaved', 'id': q.get('from', ''), 'name': q.get('name', gone)})
+            return self.reply(b'ok', 'text/plain')
+        if path == '/save':  # our window asks a remote computer to save us
+            to = q.get('to', '')
+            r = remotes.get(to[2:]) if to.startswith('r:') else None
+            if not r or not r.get('host'):
+                return self.reply(b'That computer needs the newest TapShare to be saved', 'text/plain', 404)
+            saving.add(to[2:])
+            try:
+                c = http.client.HTTPConnection(r['ip'], r['port'], timeout=8)
+                c.request('POST', '/saveask?' + urlencode({'from': ID, 'name': NAME, 'host': HOST, 'port': PORT, 'by': q.get('id', '')}))
+                st = c.getresponse(); st.read(); c.close()
+            except (OSError, http.client.HTTPException):
+                saving.discard(to[2:])
+                return self.reply(b'Could not reach that device. Is TapShare open there?', 'text/plain', 502)
+            if st.status != 200:
+                saving.discard(to[2:])
+                return self.reply(b'That computer needs the newest TapShare to be saved', 'text/plain', 502)
+            return self.reply(b'ok', 'text/plain')
+        if path == '/forget':  # remove a saved device here and tell that computer to remove us
+            host = q.get('host', '')
+            with lock:
+                saved.pop(host, None); persist()
+                targets = [r for r in remotes.values() if r.get('host') == host]
+            for r in targets:
+                try:
+                    c = http.client.HTTPConnection(r['ip'], r['port'], timeout=5)
+                    c.request('POST', '/unsaveme?' + urlencode({'host': HOST, 'from': ID, 'name': NAME}))
+                    c.getresponse().read(); c.close()
+                except (OSError, http.client.HTTPException):
+                    pass
+            return self.reply(b'ok', 'text/plain')
+        if path == '/disconnect':  # our window disconnects from a remote computer
+            to = q.get('to', '')
+            with lock: approved.discard(to[2:])
+            r = remotes.get(to[2:]) if to.startswith('r:') else None
+            if r:
+                try:
+                    c = http.client.HTTPConnection(r['ip'], r['port'], timeout=5)
+                    c.request('POST', '/bye?' + urlencode({'from': ID, 'name': NAME}))
+                    c.getresponse().read(); c.close()
+                except (OSError, http.client.HTTPException):
+                    pass
             return self.reply(b'ok', 'text/plain')
         if path == '/reply':  # the other computer answered our connection request
             with lock:
@@ -291,7 +455,7 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(b'That device is gone', 'text/plain', 404)
             try:
                 c = http.client.HTTPConnection(r['ip'], r['port'], timeout=8)
-                c.request('POST', '/request?' + urlencode({'from': ID, 'name': NAME, 'port': PORT, 'by': q.get('id', '')}))
+                c.request('POST', '/request?' + urlencode({'from': ID, 'name': NAME, 'port': PORT, 'by': q.get('id', ''), 'host': HOST}))
                 st = c.getresponse(); st.read(); c.close()
             except (OSError, http.client.HTTPException):
                 return self.reply(b'Could not reach that device. Is TapShare open there?', 'text/plain', 502)
@@ -304,8 +468,14 @@ class H(BaseHTTPRequestHandler):
                 req = pending.pop(q.get('rid', ''), None)
             if req:
                 allow = q.get('ok') == '1'
-                if allow: approved.add(req['from'])
-                notify(req, allow)
+                if req['kind'] == 'save':
+                    if allow and req['host']:
+                        with lock:
+                            saved[req['host']] = req['name']; persist()
+                    notify_save(req, allow)
+                else:
+                    if allow: approved.add(req['from'])
+                    notify(req, allow)
             return self.reply(b'ok', 'text/plain')
         name, kind, text = q.get('name', 'file'), q.get('type', 'application/octet-stream'), bool(q.get('text'))
         if path == '/inbox':  # another PC or a phone on the LAN sent us something
@@ -347,6 +517,15 @@ def notify(req, allow):
     try:
         c = http.client.HTTPConnection(req['ip'], req['port'], timeout=5)
         c.request('POST', '/reply?' + urlencode({'from': ID, 'name': NAME, 'ok': 1 if allow else 0, 'by': req['by']}))
+        c.getresponse().read(); c.close()
+    except (OSError, http.client.HTTPException):
+        pass
+
+def notify_save(req, allow):
+    """Tell the computer that asked to be saved whether the person here confirmed."""
+    try:
+        c = http.client.HTTPConnection(req['ip'], req['port'], timeout=5)
+        c.request('POST', '/savereply?' + urlencode({'from': ID, 'name': NAME, 'host': HOST, 'ok': 1 if allow else 0, 'by': req['by']}))
         c.getresponse().read(); c.close()
     except (OSError, http.client.HTTPException):
         pass
@@ -400,7 +579,7 @@ def listen():
         try:
             m = json.loads(data)
             if m['app'] != 'tapshare' or m['id'] == ID or m.get('host') == HOST: continue
-            with lock: remotes[m['id']] = {'name': m['name'], 'ip': ip, 'port': int(m['port']), 'kind': m.get('kind', 'pc'), 'started': float(m.get('started', 0)), 'seen': time.time()}
+            with lock: remotes[m['id']] = {'name': m['name'], 'ip': ip, 'port': int(m['port']), 'kind': m.get('kind', 'pc'), 'host': str(m.get('host', '')), 'started': float(m.get('started', 0)), 'seen': time.time()}
         except (ValueError, KeyError, TypeError): pass
 
 INFO = {'url': ''}
