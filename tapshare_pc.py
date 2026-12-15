@@ -26,9 +26,12 @@ h1{margin:0;font-size:36px}p{margin:0;color:var(--mute)}
 #peers{display:flex;gap:16px;min-height:96px;overflow-x:auto}
 .peer{background:none;border:0;color:var(--ink);width:84px}.peer span{display:grid;place-items:center;width:64px;height:64px;margin:auto;border-radius:50%;background:var(--card);font-size:28px}
 .peer.on span{background:var(--pri)}
-#card{flex:1;min-height:0;background:var(--card);border-radius:28px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;margin-bottom:90px;touch-action:none;cursor:grab;transition:transform 1.4s cubic-bezier(.6,0,.3,1),opacity 1.4s;text-align:center;overflow-wrap:anywhere}
+#card{position:relative;flex:1;min-height:0;background:var(--card);border-radius:28px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;margin-bottom:90px;touch-action:none;cursor:grab;transition:transform 1.4s cubic-bezier(.6,0,.3,1),opacity 1.4s;text-align:center;overflow-wrap:anywhere}
 #card img{max-width:100%;max-height:60%;border-radius:16px}#card b{font-size:64px}a{color:var(--pri)}
 .fly{transform:translateY(-120vh) scale(.2,1.8);opacity:0}
+.x{position:absolute;top:14px;right:14px;width:40px;height:40px;padding:0;border:0;border-radius:50%;background:#0006;color:#fff;font-size:18px;cursor:pointer}
+.x.spin::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:3px solid transparent;border-top-color:var(--pri);animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
 .fab{position:fixed;right:24px;bottom:24px;width:64px;height:64px;border:0;border-radius:20px;background:var(--pri);color:#fff;font-size:32px;transition:.3s}
 .open .fab{border-radius:32px;transform:rotate(45deg)}
 menu{position:fixed;right:24px;bottom:96px;margin:0;padding:0;display:none;flex-direction:column;align-items:flex-end;gap:8px}
@@ -47,8 +50,9 @@ dialog button{border:0;border-radius:24px;padding:12px 22px;background:var(--pri
 <script>
 const $=s=>document.querySelector(s),card=$('#card'),key=new URLSearchParams(location.search).get('k');
 const id=Math.random().toString(36).slice(2),name=/Android|iPhone/.test(navigator.userAgent)?'Phone':'PC';
-let item=null,to=null,busy=false,queue=[],asks=[],asking=false;
-const conn={},kinds={};
+let item=null,to=null,busy=false,queue=[],asks=[],asking=false,sending=false,cancelled=false,ctl=null;
+const conn={},kinds={},names={},waits={};
+const spin=()=>{const x=$('#x');if(x)x.classList.toggle('spin',sending)};
 const ready=p=>!p.startsWith('r:')||kinds[p]!=='pc'||!!conn[p];
 const say=t=>$('#status').textContent=t;
 function show(it,got){
@@ -57,6 +61,7 @@ function show(it,got){
   if(!it){add('b',{textContent:'↑'});add('p',{textContent:'Press + to add, then swipe up'});return}
   if(it.type.startsWith('image/'))add('img',{src:it.url,draggable:false});
   if(it.text!=null)add('p',{textContent:it.text});else add('div',{textContent:it.name});
+  if(!got)add('button',{id:'x',className:'x'+(sending?' spin':''),textContent:'✕',onclick:xclick});
   if(got){it.text!=null?add('button',{textContent:'Copy',onclick:()=>{const a=document.createElement('textarea');a.value=it.text;document.body.append(a);a.select();document.execCommand('copy');a.remove()}}):add('a',{textContent:'Save',href:it.url,download:it.name})}
 }
 function choose(blob,nm,text){item={blob,name:nm,type:blob.type||'application/octet-stream',text,url:URL.createObjectURL(blob)};show(item);say('Swipe up to send')}
@@ -67,14 +72,26 @@ $('#box').onclose=()=>{const t=$('#msg').value;if($('#box').returnValue==='ok'&&
 $('#pick').onchange=e=>{const f=e.target.files[0];if(f)choose(f,f.name);e.target.value=''};
 document.ondragover=e=>e.preventDefault();
 document.ondrop=e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)choose(f,f.name)};
+function waitConn(pid){
+  return new Promise(res=>{waits[pid]=res;setTimeout(()=>{if(waits[pid]===res){delete waits[pid];res(false)}},60000)})
+}
+async function connect(pid,pname){
+  if(ready(pid))return true;
+  say('Asking '+pname+' to allow this…');
+  const w=waitConn(pid);
+  try{
+    const r=await fetch('/connect?'+new URLSearchParams({k:key,to:pid,id}),{method:'POST'});
+    if(!r.ok)throw await r.text()
+  }catch(e){delete waits[pid];throw typeof e==='string'&&e.length<90?e:'Could not reach that device'}
+  return await w
+}
 async function pickPeer(p){
   to=p.id;
-  if(ready(p.id))return;
-  say('Asking '+p.name+' to allow this…');
-  try{
-    const r=await fetch('/connect?'+new URLSearchParams({k:key,to:p.id,id}),{method:'POST'});
-    if(!r.ok)throw await r.text()
-  }catch(e){to=null;say(typeof e==='string'&&e.length<90?e:'Could not reach that device')}
+  try{await connect(p.id,p.name)}catch(e){to=null;say(e)}
+}
+function xclick(){
+  if(sending){cancelled=true;if(ctl)ctl.abort();const w=waits[to];if(w){delete waits[to];w(false)};return}
+  item=null;show();say('Removed')
 }
 function nextAsk(){
   if(asking||!asks.length)return;
@@ -82,6 +99,7 @@ function nextAsk(){
   $('#asktxt').textContent=r.name+' wants to connect and send you files.';
   $('#ask').onclose=async()=>{
     const yes=$('#ask').returnValue==='ok'?1:0;
+    if(yes){conn['r:'+r.from]=true;to='r:'+r.from}
     try{await fetch('/answer?'+new URLSearchParams({k:key,rid:r.id,ok:yes}),{method:'POST'})}catch{}
     say(yes?'Allowed '+r.name:'Denied '+r.name);asking=false;nextAsk()
   };
@@ -93,16 +111,20 @@ onpointerup=async e=>{
   if(y===null)return;const up=y-e.clientY;y=null;
   if(up<60||!item||busy)return;
   if(!to)return say('Pick a device first');
-  if(!ready(to))return say('Waiting for that computer to allow you');
-  busy=true;say('Sending…');
+  busy=true;sending=true;cancelled=false;spin();
+  const target=to;
   try{
-    const q=new URLSearchParams({k:key,to,name:item.name,type:item.type,text:item.text!=null?1:''});
-    const r=await fetch('/send?'+q,{method:'POST',body:item.blob});
-    if(!r.ok){if(r.status===403)delete conn[to];throw await r.text()}
+    if(!ready(target)&&!await connect(target,names[target]||'that device'))throw cancelled?'Cancelled':'They did not allow it';
+    if(cancelled)throw 'Cancelled';
+    say('Sending…');
+    ctl=new AbortController();
+    const q=new URLSearchParams({k:key,to:target,name:item.name,type:item.type,text:item.text!=null?1:''});
+    const r=await fetch('/send?'+q,{method:'POST',body:item.blob,signal:ctl.signal});
+    if(!r.ok){if(r.status===403)delete conn[target];throw await r.text()}
     card.classList.add('fly');await new Promise(z=>setTimeout(z,1500));
     item=null;card.style.transition='none';card.classList.remove('fly');show();card.offsetHeight;card.style.transition='';say('Sent ✓')
-  }catch(e){say(typeof e==='string'&&e.length<90?e:'Could not send. Try again')}
-  busy=false
+  }catch(e){say(cancelled||(e&&e.name==='AbortError')?'Cancelled':typeof e==='string'&&e.length<90?e:'Could not send. Try again')}
+  sending=false;ctl=null;busy=false;spin()
 };
 async function arrive(m){
   const url='/file/'+m.id+'?k='+key,it={...m,url};
@@ -113,9 +135,9 @@ async function arrive(m){
 async function poll(){
   try{
     const d=await(await fetch('/poll?'+new URLSearchParams({k:key,id,name}))).json();
-    d.peers.forEach(p=>kinds[p.id]=p.kind);
+    d.peers.forEach(p=>{kinds[p.id]=p.kind;names[p.id]=p.name});
     if(!d.peers.some(p=>p.id===to))to=d.peers.length===1?d.peers[0].id:null;
-    d.answers.forEach(a=>{conn['r:'+a.id]=a.ok;if(!a.ok&&to==='r:'+a.id)to=null;say(a.ok?'Connected to '+a.name+' ✓':a.name+' said no')});
+    d.answers.forEach(a=>{const pid='r:'+a.id;conn[pid]=a.ok;if(!a.ok&&to===pid)to=null;const w=waits[pid];if(w){delete waits[pid];w(a.ok)}say(a.ok?'Connected to '+a.name+' ✓':a.name+' said no')});
     asks.push(...d.requests);nextAsk();
     $('#peers').replaceChildren(...d.peers.map(p=>{const b=document.createElement('button');b.className='peer'+(p.id===to&&ready(p.id)?' on':'');b.innerHTML='<span>'+(p.kind==='phone'?'📱':'💻')+'</span>';b.append(p.name+(conn[p.id]?' ✓':''));b.onclick=()=>pickPeer(p);return b}));
     queue.push(...d.items);
@@ -130,11 +152,14 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
     def reply(self, body, kind, code=200, extra=()):
-        self.send_response(code)
-        for k, v in (('Content-Type', kind), ('Content-Length', str(len(body))), *extra):
-            self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            for k, v in (('Content-Type', kind), ('Content-Length', str(len(body))), *extra):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass  # the other side hung up (for example it cancelled)
 
     def query(self):
         u = urlparse(self.path)
@@ -173,7 +198,7 @@ class H(BaseHTTPRequestHandler):
                     for r in pending.values():
                         if not r['shown']:
                             r['shown'] = True
-                            reqs.append({'id': r['id'], 'name': r['name']})
+                            reqs.append({'id': r['id'], 'name': r['name'], 'from': r['from']})
             out = {'peers': others, 'items': items, 'requests': reqs,
                    'answers': [{'id': a['id'], 'name': a['name'], 'ok': a['ok']} for a in mine]}
             return self.reply(json.dumps(out).encode(), 'application/json')
@@ -194,19 +219,30 @@ class H(BaseHTTPRequestHandler):
     def save(self, size):
         """Stream the request body to a temp file (no whole-file buffering in RAM)."""
         fid = secrets.token_hex(8)
-        with open(os.path.join(TMP, fid), 'wb') as fh:
-            left = size
-            while left > 0:
-                chunk = self.rfile.read(min(1 << 18, left))
-                if not chunk: break
-                fh.write(chunk); left -= len(chunk)
+        path = os.path.join(TMP, fid)
+        left = size
+        with open(path, 'wb') as fh:
+            try:
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 18, left))
+                    if not chunk: break
+                    fh.write(chunk); left -= len(chunk)
+            except OSError:
+                pass
+        if left > 0:  # the sender cancelled part-way: throw the partial file away
+            try: os.remove(path)
+            except OSError: pass
+            return None
         return fid
 
     def drain(self, left):
-        while left > 0:
-            chunk = self.rfile.read(min(1 << 18, left))
-            if not chunk: break
-            left -= len(chunk)
+        try:
+            while left > 0:
+                chunk = self.rfile.read(min(1 << 18, left))
+                if not chunk: break
+                left -= len(chunk)
+        except OSError:
+            pass
 
     def relay(self, r, size, qs):
         """Pipe the body straight on to another device as it arrives. Returns an error text or None."""
@@ -220,6 +256,9 @@ class H(BaseHTTPRequestHandler):
                 chunk = self.rfile.read(min(1 << 18, left))
                 if not chunk: break
                 c.send(chunk); left -= len(chunk)
+            if left > 0:  # the sender cancelled: hang up so the other computer discards the partial file
+                c.close()
+                return 'Cancelled'
             resp = c.getresponse(); body = resp.read().decode('utf-8', 'replace'); c.close()
             if resp.status == 403: return 'FORBIDDEN'
             return None if resp.status == 200 else (body or 'They refused it')
@@ -243,6 +282,7 @@ class H(BaseHTTPRequestHandler):
         if path == '/reply':  # the other computer answered our connection request
             with lock:
                 answers.append({'by': q.get('by', ''), 'id': q.get('from', ''), 'name': q.get('name', 'Device'), 'ok': q.get('ok') == '1'})
+                if q.get('ok') == '1': approved.add(q.get('from', ''))  # allowing us also lets them send to us, no second invite needed
             return self.reply(b'ok', 'text/plain')
         if path == '/connect':  # our own window asks a remote computer to allow us
             to = q.get('to', '')
@@ -279,7 +319,9 @@ class H(BaseHTTPRequestHandler):
             if not targets:
                 self.drain(size)
                 return self.reply(b'Open TapShare in a browser on that PC', 'text/plain', 409)
-            deliver(targets, name, kind, self.save(size), text)
+            fid = self.save(size)
+            if fid is None: return
+            deliver(targets, name, kind, fid, text)
             return self.reply(b'ok', 'text/plain')
         to = q.get('to', '')
         if to.startswith('r:'):  # forward to another PC or a phone
@@ -293,7 +335,9 @@ class H(BaseHTTPRequestHandler):
             if err:
                 return self.reply(err.encode(), 'text/plain', 502)
         elif to in peers:
-            deliver([to], name, kind, self.save(size), text)
+            fid = self.save(size)
+            if fid is None: return
+            deliver([to], name, kind, fid, text)
         else:
             return self.reply(b'No', 'text/plain', 400)
         self.reply(b'ok', 'text/plain')
@@ -334,6 +378,17 @@ def local_ips():
     except OSError: pass
     return ips
 
+def is_mine(ip):
+    """True if this address belongs to this computer: the OS only lets us bind to our own addresses."""
+    t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        t.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        t.close()
+
 def listen():
     mine = local_ips()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -341,7 +396,7 @@ def listen():
     s.bind(('', DPORT))
     while True:
         data, (ip, _) = s.recvfrom(2048)
-        if ip in mine: continue  # a beacon from this same computer is never another device
+        if ip in mine or is_mine(ip): continue  # a beacon from this same computer is never another device
         try:
             m = json.loads(data)
             if m['app'] != 'tapshare' or m['id'] == ID or m.get('host') == HOST: continue
