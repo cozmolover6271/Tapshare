@@ -1,5 +1,12 @@
 name: Build TapShare
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  push:
+    paths-ignore:
+      - 'tapshare_pc.py'
+      - '.github/workflows/build-pc.yml'
+      - '!tapshare_pc.py'
+      - '!.github/workflows/build-pc.yml'
 permissions:
   contents: write
 jobs:
