@@ -1,5 +1,5 @@
 """TapShare Flow for PC. Run: python tapshare_pc.py   (PC and phone on the same Wi-Fi)"""
-import http.client, json, os, secrets, shutil, socket, sys, tempfile, threading, time, webbrowser
+import http.client, json, multiprocessing, os, secrets, shutil, socket, sys, tempfile, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urlencode
 
@@ -120,7 +120,8 @@ class H(BaseHTTPRequestHandler):
                 now = time.time()
                 me = peers.setdefault(q['id'], {'items': []})
                 me.update(seen=now, name=q.get('name', 'Device'))
-                others = [{'id': i, 'name': p['name'], 'kind': 'phone' if p['name'] == 'Phone' else 'pc'} for i, p in peers.items() if i != q['id'] and now - p['seen'] < 5]
+                # the PC's own window reports itself as "PC"; show the real computer name to other devices
+                others = [{'id': i, 'name': NAME if p['name'] == 'PC' else p['name'], 'kind': 'phone' if p['name'] == 'Phone' else 'pc'} for i, p in peers.items() if i != q['id'] and now - p['seen'] < 5]
                 others += [{'id': 'r:' + i, 'name': r['name'], 'kind': r['kind']} for i, r in remotes.items() if now - r['seen'] < 7]
                 items, me['items'] = me['items'], []
             return self.reply(json.dumps({'peers': others, 'items': items}).encode(), 'application/json')
@@ -218,12 +219,25 @@ def beacon(ip):
             except OSError: pass
         time.sleep(2)
 
+def local_ips():
+    """Every address that belongs to this machine, so we can ignore TapShare copies running on it."""
+    ips = {'127.0.0.1'}
+    try: ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError: pass
+    try:
+        t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        t.connect(('10.255.255.255', 1)); ips.add(t.getsockname()[0]); t.close()
+    except OSError: pass
+    return ips
+
 def listen():
+    mine = local_ips()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(('', DPORT))
     while True:
         data, (ip, _) = s.recvfrom(2048)
+        if ip in mine: continue  # a beacon from this same computer is never another device
         try:
             m = json.loads(data)
             if m['app'] != 'tapshare' or m['id'] == ID: continue
@@ -231,6 +245,7 @@ def listen():
         except (ValueError, KeyError, TypeError): pass
 
 if __name__ == '__main__':
+    multiprocessing.freeze_support()  # stops the packaged .exe from re-launching itself and creating duplicate copies
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(('10.255.255.255', 1))
