@@ -73,7 +73,7 @@ private fun launchFrom(v: View) {
     shader.setFloatUniform("c", at[0] - base[0] + v.width / 2f, at[1] - base[1] + v.height / 2f)
     shader.setFloatUniform("amp", dp(50).toFloat())
     android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-      duration = 650
+      duration = 900
       addUpdateListener {
         shader.setFloatUniform("t", it.animatedValue as Float)
         root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"))
@@ -89,7 +89,7 @@ private fun launchFrom(v: View) {
       val grow = android.app.ActivityOptions.makeClipRevealAnimation(v, 0, 0, v.width, v.height)
       startActivity(target, grow.toBundle())
     } catch (e: Exception) { say("No app can open this") }
-  }, 220)
+  }, 40)
 }
 
 private fun viewer(u: Uri)''')
