@@ -29,11 +29,15 @@ h1{margin:0;font-size:36px}p{margin:0;color:var(--mute)}
 .open .fab{border-radius:32px;transform:rotate(45deg)}
 menu{position:fixed;right:24px;bottom:96px;margin:0;padding:0;display:none;flex-direction:column;align-items:flex-end;gap:8px}
 .open menu{display:flex}menu button{border:0;border-radius:28px;height:52px;padding:0 24px;background:var(--pri);color:#fff;font:600 16px inherit}
+dialog{border:0;border-radius:28px;background:var(--card);color:var(--ink);padding:20px;width:min(340px,80vw)}
+dialog::backdrop{background:#000b}textarea{box-sizing:border-box;width:100%;border:0;border-radius:16px;padding:12px;background:var(--bg);color:var(--ink);font:inherit;resize:none;margin-bottom:12px}
+dialog button{border:0;border-radius:24px;padding:12px 22px;background:var(--pri);color:#fff;font:600 15px inherit}
 </style>
 <main><h1>TapShare</h1><p id="status">Looking for other devices…  Phone link: %%URL%%</p>
 <div id="peers"></div><div id="card"></div></main>
 <div id="ui"><menu><button id="bf">File</button><button id="bt">Text</button></menu><button class="fab" aria-label="Add">+</button></div>
 <input type="file" id="pick" hidden>
+<dialog id="box"><form method="dialog"><textarea id="msg" rows="5" aria-label="Message" placeholder="Type a message"></textarea><button value="ok">Add</button> <button value="no">Cancel</button></form></dialog>
 <script>
 const $=s=>document.querySelector(s),card=$('#card'),key=new URLSearchParams(location.search).get('k');
 const id=Math.random().toString(36).slice(2),name=/Android|iPhone/.test(navigator.userAgent)?'Phone':'PC';
@@ -50,7 +54,8 @@ function show(it,got){
 function choose(blob,nm,text){item={blob,name:nm,type:blob.type||'application/octet-stream',text,url:URL.createObjectURL(blob)};show(item);say('Swipe up to send')}
 $('.fab').onclick=()=>$('#ui').classList.toggle('open');
 $('#bf').onclick=()=>{$('#ui').className='';$('#pick').click()};
-$('#bt').onclick=()=>{$('#ui').className='';const t=prompt('Message');if(t)choose(new Blob([t],{type:'text/plain'}),'message.txt',t)};
+$('#bt').onclick=()=>{$('#ui').className='';$('#msg').value='';$('#box').showModal()};
+$('#box').onclose=()=>{const t=$('#msg').value;if($('#box').returnValue==='ok'&&t.trim())choose(new Blob([t],{type:'text/plain'}),'message.txt',t)};
 $('#pick').onchange=e=>{const f=e.target.files[0];if(f)choose(f,f.name);e.target.value=''};
 document.ondragover=e=>e.preventDefault();
 document.ondrop=e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)choose(f,f.name)};
@@ -232,9 +237,34 @@ if __name__ == '__main__':
     except OSError:
         ip = '127.0.0.1'
     URL = f'http://{ip}:{PORT}/?k={KEY}'
-    server = ThreadingHTTPServer(('0.0.0.0', PORT), H)
+    class Server(ThreadingHTTPServer):
+        allow_reuse_address = os.name != 'nt'
+    try:
+        server = Server(('0.0.0.0', PORT), H)
+    except OSError:  # another copy already has the port: take a free one
+        server = Server(('0.0.0.0', 0), H)
+        PORT = server.server_address[1]
+        URL = f'http://{ip}:{PORT}/?k={KEY}'
     threading.Thread(target=listen, daemon=True).start()
     threading.Thread(target=beacon, args=(ip,), daemon=True).start()
     print(f'\nOther PCs running TapShare appear automatically.\nPhone link:  {URL}\nClose this window to stop.\n')
-    webbrowser.open(f'http://localhost:{PORT}/?k={KEY}')
-    server.serve_forever()
+    local = f'http://127.0.0.1:{PORT}/?k={KEY}'
+    try:
+        import webview
+    except ImportError:  # running the .py without pywebview installed
+        webbrowser.open(local)
+        server.serve_forever()
+    else:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            webview.settings['ALLOW_DOWNLOADS'] = True
+            webview.create_window('TapShare', local, width=480, height=820, min_size=(380, 600),
+                                  background_color='#120e24', text_select=True)
+            webview.start()
+        except Exception as err:  # no app window possible (e.g. WebView2 missing): use the browser, keep running
+            try:
+                open(os.path.join(TMP, 'window-error.txt'), 'w').write(repr(err))
+            except OSError:
+                pass
+            webbrowser.open(local)
+            threading.Event().wait()
