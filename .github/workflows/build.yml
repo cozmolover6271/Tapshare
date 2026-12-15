@@ -1809,6 +1809,7 @@ jobs:
               open(main, 'w', encoding='utf-8').write(s)
               print('switched %d places to the fast mode' % n)
           PY
+      - run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/open_patch.py -o open_patch.py && python3 open_patch.py
       - run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
       - run: gradle assembleDebug
       - name: Publish release
