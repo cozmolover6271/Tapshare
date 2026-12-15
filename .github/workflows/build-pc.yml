@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
+      - name: Stamp the version number
+        run: (Get-Content tapshare_pc.py) -replace "vDEV","v$env:GITHUB_RUN_NUMBER" | Set-Content tapshare_pc.py -Encoding utf8
       - run: pip install pyinstaller pywebview
       - run: pyinstaller --onefile --noconsole --collect-all webview --hidden-import clr --name TapShare tapshare_pc.py
       - name: Publish to the fixed pc-latest release
@@ -24,3 +26,4 @@ jobs:
             gh release create pc-latest --repo $repo --title "TapShare for PC (always the newest)" --notes "Download TapShare.exe and double-click it." --latest=false
           }
           gh release upload pc-latest dist/TapShare.exe --clobber --repo $repo
+          gh release edit pc-latest --title "TapShare for PC v$env:GITHUB_RUN_NUMBER" --notes "Version v$env:GITHUB_RUN_NUMBER. Download TapShare.exe and double-click it." --repo $repo
