@@ -1,12 +1,14 @@
 """TapShare Flow for PC. Run: python tapshare_pc.py   (PC and phone on the same Wi-Fi)"""
-import http.client, json, multiprocessing, os, secrets, shutil, socket, sys, tempfile, threading, time, webbrowser
+import http.client, json, multiprocessing, os, secrets, shutil, socket, sys, tempfile, threading, time, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urlencode
 
 VERSION = 'vDEV'
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 DPORT, KEY, ID, NAME = 8766, secrets.token_hex(4), secrets.token_hex(4), socket.gethostname()
+HOST, STARTED = str(uuid.getnode()), time.time()  # HOST is the same for every copy on this computer
 peers, files, remotes, lock = {}, {}, {}, threading.Lock()
+approved, pending, answers = set(), {}, []  # approval is kept in memory only, so it is asked again every run
 last_pc = [time.time()]  # last time this computer's own window/tab polled (used to quit when it is closed)
 TMP = os.path.join(tempfile.gettempdir(), 'tapshare')
 os.makedirs(TMP, exist_ok=True)
@@ -32,6 +34,7 @@ h1{margin:0;font-size:36px}p{margin:0;color:var(--mute)}
 menu{position:fixed;right:24px;bottom:96px;margin:0;padding:0;display:none;flex-direction:column;align-items:flex-end;gap:8px}
 .open menu{display:flex}menu button{border:0;border-radius:28px;height:52px;padding:0 24px;background:var(--pri);color:#fff;font:600 16px inherit}
 dialog{border:0;border-radius:28px;background:var(--card);color:var(--ink);padding:20px;width:min(340px,80vw)}
+dialog p{color:var(--ink);margin-bottom:16px}
 dialog::backdrop{background:#000b}textarea{box-sizing:border-box;width:100%;border:0;border-radius:16px;padding:12px;background:var(--bg);color:var(--ink);font:inherit;resize:none;margin-bottom:12px}
 dialog button{border:0;border-radius:24px;padding:12px 22px;background:var(--pri);color:#fff;font:600 15px inherit}
 </style>
@@ -40,10 +43,13 @@ dialog button{border:0;border-radius:24px;padding:12px 22px;background:var(--pri
 <div id="ui"><menu><button id="bf">File</button><button id="bt">Text</button></menu><button class="fab" aria-label="Add">+</button></div>
 <input type="file" id="pick" hidden>
 <dialog id="box"><form method="dialog"><textarea id="msg" rows="5" aria-label="Message" placeholder="Type a message"></textarea><button value="ok">Add</button> <button value="no">Cancel</button></form></dialog>
+<dialog id="ask"><form method="dialog"><p id="asktxt"></p><button value="ok">Allow</button> <button value="no">Deny</button></form></dialog>
 <script>
 const $=s=>document.querySelector(s),card=$('#card'),key=new URLSearchParams(location.search).get('k');
 const id=Math.random().toString(36).slice(2),name=/Android|iPhone/.test(navigator.userAgent)?'Phone':'PC';
-let item=null,to=null,busy=false,queue=[];
+let item=null,to=null,busy=false,queue=[],asks=[],asking=false;
+const conn={},kinds={};
+const ready=p=>!p.startsWith('r:')||kinds[p]!=='pc'||!!conn[p];
 const say=t=>$('#status').textContent=t;
 function show(it,got){
   card.replaceChildren();
@@ -61,16 +67,38 @@ $('#box').onclose=()=>{const t=$('#msg').value;if($('#box').returnValue==='ok'&&
 $('#pick').onchange=e=>{const f=e.target.files[0];if(f)choose(f,f.name);e.target.value=''};
 document.ondragover=e=>e.preventDefault();
 document.ondrop=e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)choose(f,f.name)};
+async function pickPeer(p){
+  to=p.id;
+  if(ready(p.id))return;
+  say('Asking '+p.name+' to allow this…');
+  try{
+    const r=await fetch('/connect?'+new URLSearchParams({k:key,to:p.id,id}),{method:'POST'});
+    if(!r.ok)throw await r.text()
+  }catch(e){to=null;say(typeof e==='string'&&e.length<90?e:'Could not reach that device')}
+}
+function nextAsk(){
+  if(asking||!asks.length)return;
+  asking=true;const r=asks.shift();
+  $('#asktxt').textContent=r.name+' wants to connect and send you files.';
+  $('#ask').onclose=async()=>{
+    const yes=$('#ask').returnValue==='ok'?1:0;
+    try{await fetch('/answer?'+new URLSearchParams({k:key,rid:r.id,ok:yes}),{method:'POST'})}catch{}
+    say(yes?'Allowed '+r.name:'Denied '+r.name);asking=false;nextAsk()
+  };
+  $('#ask').showModal()
+}
 let y=null;
 card.onpointerdown=e=>{if(!e.target.closest('a,button'))y=e.clientY};
 onpointerup=async e=>{
   if(y===null)return;const up=y-e.clientY;y=null;
   if(up<60||!item||busy)return;
   if(!to)return say('Pick a device first');
+  if(!ready(to))return say('Waiting for that computer to allow you');
   busy=true;say('Sending…');
   try{
     const q=new URLSearchParams({k:key,to,name:item.name,type:item.type,text:item.text!=null?1:''});
-    const r=await fetch('/send?'+q,{method:'POST',body:item.blob});if(!r.ok)throw await r.text();
+    const r=await fetch('/send?'+q,{method:'POST',body:item.blob});
+    if(!r.ok){if(r.status===403)delete conn[to];throw await r.text()}
     card.classList.add('fly');await new Promise(z=>setTimeout(z,1500));
     item=null;card.style.transition='none';card.classList.remove('fly');show();card.offsetHeight;card.style.transition='';say('Sent ✓')
   }catch(e){say(typeof e==='string'&&e.length<90?e:'Could not send. Try again')}
@@ -85,8 +113,11 @@ async function arrive(m){
 async function poll(){
   try{
     const d=await(await fetch('/poll?'+new URLSearchParams({k:key,id,name}))).json();
+    d.peers.forEach(p=>kinds[p.id]=p.kind);
     if(!d.peers.some(p=>p.id===to))to=d.peers.length===1?d.peers[0].id:null;
-    $('#peers').replaceChildren(...d.peers.map(p=>{const b=document.createElement('button');b.className='peer'+(p.id===to?' on':'');b.innerHTML='<span>'+(p.kind==='phone'?'📱':'💻')+'</span>';b.append(p.name);b.onclick=()=>to=p.id;return b}));
+    d.answers.forEach(a=>{conn['r:'+a.id]=a.ok;if(!a.ok&&to==='r:'+a.id)to=null;say(a.ok?'Connected to '+a.name+' ✓':a.name+' said no')});
+    asks.push(...d.requests);nextAsk();
+    $('#peers').replaceChildren(...d.peers.map(p=>{const b=document.createElement('button');b.className='peer'+(p.id===to&&ready(p.id)?' on':'');b.innerHTML='<span>'+(p.kind==='phone'?'📱':'💻')+'</span>';b.append(p.name+(conn[p.id]?' ✓':''));b.onclick=()=>pickPeer(p);return b}));
     queue.push(...d.items);
     if(queue.length&&!busy){busy=true;await arrive(queue.shift());busy=false}
   }catch{busy=false;say('Lost the PC. Is TapShare still running?')}
@@ -127,9 +158,25 @@ class H(BaseHTTPRequestHandler):
                 pcs = [(p['seen'], i) for i, p in peers.items() if i != q['id'] and p['name'] == 'PC' and now - p['seen'] < 5]
                 if me['name'] != 'PC' and pcs:
                     others.insert(0, {'id': max(pcs)[1], 'name': NAME, 'kind': 'pc'})
-                others += [{'id': 'r:' + i, 'name': r['name'], 'kind': r['kind']} for i, r in remotes.items() if now - r['seen'] < 7]
+                # other devices: one entry per address (the newest copy), however many copies are running there
+                for k in [k for k, r in remotes.items() if now - r['seen'] > 30]: del remotes[k]
+                best = {}
+                for i, r in remotes.items():
+                    if now - r['seen'] < 7 and (r['ip'] not in best or r['started'] > remotes[best[r['ip']]]['started']):
+                        best[r['ip']] = i
+                others += [{'id': 'r:' + i, 'name': remotes[i]['name'], 'kind': remotes[i]['kind']} for i in best.values()]
                 items, me['items'] = me['items'], []
-            return self.reply(json.dumps({'peers': others, 'items': items}).encode(), 'application/json')
+                mine = [a for a in answers if a['by'] == q['id']]
+                answers[:] = [a for a in answers if a['by'] != q['id']]
+                reqs = []
+                if me['name'] == 'PC':
+                    for r in pending.values():
+                        if not r['shown']:
+                            r['shown'] = True
+                            reqs.append({'id': r['id'], 'name': r['name']})
+            out = {'peers': others, 'items': items, 'requests': reqs,
+                   'answers': [{'id': a['id'], 'name': a['name'], 'ok': a['ok']} for a in mine]}
+            return self.reply(json.dumps(out).encode(), 'application/json')
         f = files.get(path.rsplit('/', 1)[-1])
         if not f:
             return self.reply(b'Not found', 'text/plain', 404)
@@ -174,6 +221,7 @@ class H(BaseHTTPRequestHandler):
                 if not chunk: break
                 c.send(chunk); left -= len(chunk)
             resp = c.getresponse(); body = resp.read().decode('utf-8', 'replace'); c.close()
+            if resp.status == 403: return 'FORBIDDEN'
             return None if resp.status == 200 else (body or 'They refused it')
         except (OSError, http.client.HTTPException):
             self.drain(left)  # let the browser finish its upload so it can read our message
@@ -182,14 +230,54 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         path, q, ok = self.query()
         size = int(self.headers.get('Content-Length', 0))
-        if size > 4_000_000_000 or not (path == '/inbox' or (ok and path == '/send')):
+        if size > 4_000_000_000 or not (path in ('/inbox', '/request', '/reply') or (ok and path in ('/send', '/connect', '/answer'))):
             return self.reply(b'No', 'text/plain', 400)
+        if path == '/request':  # another computer asks to connect to us: shown as a popup in our window
+            fr = q.get('from', '')
+            with lock:
+                for k in [k for k, v in pending.items() if v['from'] == fr]: del pending[k]
+                rid = secrets.token_hex(4)
+                pending[rid] = {'id': rid, 'from': fr, 'by': q.get('by', ''), 'name': q.get('name', 'A computer'),
+                                'ip': self.client_address[0], 'port': int(q.get('port') or 0), 'shown': False}
+            return self.reply(b'ok', 'text/plain')
+        if path == '/reply':  # the other computer answered our connection request
+            with lock:
+                answers.append({'by': q.get('by', ''), 'id': q.get('from', ''), 'name': q.get('name', 'Device'), 'ok': q.get('ok') == '1'})
+            return self.reply(b'ok', 'text/plain')
+        if path == '/connect':  # our own window asks a remote computer to allow us
+            to = q.get('to', '')
+            r = remotes.get(to[2:]) if to.startswith('r:') else None
+            if not r:
+                return self.reply(b'That device is gone', 'text/plain', 404)
+            try:
+                c = http.client.HTTPConnection(r['ip'], r['port'], timeout=8)
+                c.request('POST', '/request?' + urlencode({'from': ID, 'name': NAME, 'port': PORT, 'by': q.get('id', '')}))
+                st = c.getresponse(); st.read(); c.close()
+            except (OSError, http.client.HTTPException):
+                return self.reply(b'Could not reach that device. Is TapShare open there?', 'text/plain', 502)
+            if st.status != 200:  # an older TapShare has no approval step: let it through
+                with lock:
+                    answers.append({'by': q.get('id', ''), 'id': to[2:], 'name': r['name'], 'ok': True})
+            return self.reply(b'ok', 'text/plain')
+        if path == '/answer':  # the person here pressed Allow or Deny
+            with lock:
+                req = pending.pop(q.get('rid', ''), None)
+            if req:
+                allow = q.get('ok') == '1'
+                if allow: approved.add(req['from'])
+                notify(req, allow)
+            return self.reply(b'ok', 'text/plain')
         name, kind, text = q.get('name', 'file'), q.get('type', 'application/octet-stream'), bool(q.get('text'))
         if path == '/inbox':  # another PC or a phone on the LAN sent us something
+            fr = q.get('from')
+            if fr and fr not in approved:
+                self.drain(size)
+                return self.reply(b'Allow this device on the other computer first', 'text/plain', 403)
             with lock:
                 now = time.time()
                 targets = [i for i, p in peers.items() if now - p['seen'] < 5]
             if not targets:
+                self.drain(size)
                 return self.reply(b'Open TapShare in a browser on that PC', 'text/plain', 409)
             deliver(targets, name, kind, self.save(size), text)
             return self.reply(b'ok', 'text/plain')
@@ -199,7 +287,9 @@ class H(BaseHTTPRequestHandler):
             if not r:
                 self.drain(size)
                 return self.reply(b'That device is gone', 'text/plain', 404)
-            err = self.relay(r, size, urlencode({'name': name, 'type': kind, 'text': 1 if text else ''}))
+            err = self.relay(r, size, urlencode({'name': name, 'type': kind, 'text': 1 if text else '', 'from': ID}))
+            if err == 'FORBIDDEN':
+                return self.reply(b'Allow this device on the other computer first', 'text/plain', 403)
             if err:
                 return self.reply(err.encode(), 'text/plain', 502)
         elif to in peers:
@@ -207,6 +297,15 @@ class H(BaseHTTPRequestHandler):
         else:
             return self.reply(b'No', 'text/plain', 400)
         self.reply(b'ok', 'text/plain')
+
+def notify(req, allow):
+    """Tell the computer that asked whether the person here said yes or no."""
+    try:
+        c = http.client.HTTPConnection(req['ip'], req['port'], timeout=5)
+        c.request('POST', '/reply?' + urlencode({'from': ID, 'name': NAME, 'ok': 1 if allow else 0, 'by': req['by']}))
+        c.getresponse().read(); c.close()
+    except (OSError, http.client.HTTPException):
+        pass
 
 def deliver(targets, name, kind, fid, text):
     files[fid] = (name, kind, os.path.join(TMP, fid))
@@ -217,7 +316,7 @@ def deliver(targets, name, kind, fid, text):
 def beacon(ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    msg = json.dumps({'app': 'tapshare', 'id': ID, 'name': NAME, 'port': PORT, 'kind': 'pc'}).encode()
+    msg = json.dumps({'app': 'tapshare', 'id': ID, 'name': NAME, 'port': PORT, 'kind': 'pc', 'host': HOST, 'started': STARTED}).encode()
     while True:
         for dest in {'255.255.255.255', ip.rsplit('.', 1)[0] + '.255'}:
             try: s.sendto(msg, (dest, DPORT))
@@ -245,8 +344,8 @@ def listen():
         if ip in mine: continue  # a beacon from this same computer is never another device
         try:
             m = json.loads(data)
-            if m['app'] != 'tapshare' or m['id'] == ID: continue
-            with lock: remotes[m['id']] = {'name': m['name'], 'ip': ip, 'port': int(m['port']), 'kind': m.get('kind', 'pc'), 'seen': time.time()}
+            if m['app'] != 'tapshare' or m['id'] == ID or m.get('host') == HOST: continue
+            with lock: remotes[m['id']] = {'name': m['name'], 'ip': ip, 'port': int(m['port']), 'kind': m.get('kind', 'pc'), 'started': float(m.get('started', 0)), 'seen': time.time()}
         except (ValueError, KeyError, TypeError): pass
 
 INFO = {'url': ''}
@@ -286,15 +385,19 @@ if __name__ == '__main__':
         ip = s.getsockname()[0]
     except OSError:
         ip = '127.0.0.1'
-    URL = f'http://{ip}:{PORT}/?k={KEY}'
     class Server(ThreadingHTTPServer):
         allow_reuse_address = os.name != 'nt'
-    try:
-        server = Server(('0.0.0.0', PORT), H)
-    except OSError:  # another copy already has the port: take a free one
+    server = None
+    for p in [PORT] + list(range(8765, 8801)):  # stay inside the range the firewall rule allows
+        try:
+            server = Server(('0.0.0.0', p), H); PORT = p
+            break
+        except OSError:
+            continue
+    if server is None:
         server = Server(('0.0.0.0', 0), H)
         PORT = server.server_address[1]
-        URL = f'http://{ip}:{PORT}/?k={KEY}'
+    URL = f'http://{ip}:{PORT}/?k={KEY}'
     threading.Thread(target=listen, daemon=True).start()
     threading.Thread(target=beacon, args=(ip,), daemon=True).start()
     print(f'\nOther PCs running TapShare appear automatically.\nPhone link:  {URL}\nClose this window to stop.\n')
