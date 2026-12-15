@@ -3,6 +3,7 @@ import http.client, json, os, secrets, shutil, socket, sys, tempfile, threading,
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urlencode
 
+VERSION = 'vDEV'
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 DPORT, KEY, ID, NAME = 8766, secrets.token_hex(4), secrets.token_hex(4), socket.gethostname()
 peers, files, remotes, lock = {}, {}, {}, threading.Lock()
@@ -33,7 +34,7 @@ dialog{border:0;border-radius:28px;background:var(--card);color:var(--ink);paddi
 dialog::backdrop{background:#000b}textarea{box-sizing:border-box;width:100%;border:0;border-radius:16px;padding:12px;background:var(--bg);color:var(--ink);font:inherit;resize:none;margin-bottom:12px}
 dialog button{border:0;border-radius:24px;padding:12px 22px;background:var(--pri);color:#fff;font:600 15px inherit}
 </style>
-<main><h1>TapShare</h1><p id="status">Looking for other devices…  Phone link: %%URL%%</p>
+<main><h1>TapShare <small style="font-size:14px;color:var(--mute)">%%VER%%</small></h1><p id="status">Looking for other devices…  Phone link: %%URL%%</p>
 <div id="peers"></div><div id="card"></div></main>
 <div id="ui"><menu><button id="bf">File</button><button id="bt">Text</button></menu><button class="fab" aria-label="Add">+</button></div>
 <input type="file" id="pick" hidden>
@@ -113,7 +114,7 @@ class H(BaseHTTPRequestHandler):
         if not ok:
             return self.reply(b'Use the link shown on the PC', 'text/plain', 403)
         if path == '/':
-            return self.reply(PAGE.replace('%%URL%%', URL).encode(), 'text/html; charset=utf-8')
+            return self.reply(PAGE.replace('%%URL%%', URL).replace('%%VER%%', VERSION).encode(), 'text/html; charset=utf-8')
         if path == '/poll':
             with lock:
                 now = time.time()
@@ -258,7 +259,7 @@ if __name__ == '__main__':
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             webview.settings['ALLOW_DOWNLOADS'] = True
-            webview.create_window('TapShare', local, width=480, height=820, min_size=(380, 600),
+            webview.create_window('TapShare ' + VERSION, local, width=480, height=820, min_size=(380, 600),
                                   background_color='#120e24', text_select=True)
             webview.start()
         except Exception as err:  # no app window possible (e.g. WebView2 missing): use the browser, keep running
