@@ -1,20 +1,25 @@
-import re
+import os, re
 p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
 s = open(p, encoding='utf-8').read()
+DRY = bool(os.environ.get('DRYRUN'))
 
 def rep(old, new):
     global s
     if s.count(old) != 1:
+        if DRY:
+            print('DRYRUN skipped:', old[:70]); return
         raise SystemExit('PATCH FAILED at: ' + old[:90])
     s = s.replace(old, new)
 
-def rx(pattern, new):
+def rx(pattern, new, flags=re.S):
     global s
-    s, n = re.subn(pattern, lambda m: new, s, count=1)
+    s, n = re.subn(pattern, lambda m: new, s, count=1, flags=flags)
     if n != 1:
+        if DRY:
+            print('DRYRUN skipped:', pattern[:70]); return
         raise SystemExit('PATCH FAILED at: ' + pattern[:90])
 
-# ---------- Smoke burst view ----------
+# ---------- Smoke, and a layer that paints the new background as the smoke passes ----------
 rep('class MainActivity : Activity() {', '''class Smoke(c: Context) : View(c) {
   private class P(val angle: Float, val dist: Float, val size: Float, val delay: Float, val shader: RadialGradient)
   private var ps: List<P> = emptyList()
@@ -22,9 +27,9 @@ rep('class MainActivity : Activity() {', '''class Smoke(c: Context) : View(c) {
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
   fun burst(colors: IntArray) {
     val r = java.util.Random()
-    ps = List(48) {
+    ps = List(56) {
       val col = colors[it % colors.size]
-      P(90f + r.nextFloat() * 90f, 0.35f + r.nextFloat() * 0.75f, 0.5f + r.nextFloat() * 0.7f, r.nextFloat() * 0.25f,
+      P(90f + r.nextFloat() * 90f, 1.0f + r.nextFloat() * 0.6f, 0.5f + r.nextFloat() * 0.7f, r.nextFloat() * 0.2f,
         RadialGradient(0f, 0f, 1f, intArrayOf(col, Color.argb(120, Color.red(col), Color.green(col), Color.blue(col)), Color.TRANSPARENT),
           floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP))
     }
@@ -32,34 +37,61 @@ rep('class MainActivity : Activity() {', '''class Smoke(c: Context) : View(c) {
   }
   override fun onDraw(cv: Canvas) {
     if (ps.isEmpty()) return
-    val t = (SystemClock.uptimeMillis() - start) / 1500f
+    val t = (SystemClock.uptimeMillis() - start) / 2600f
     if (t >= 1f) { ps = emptyList(); return }
     val w = width.toFloat(); val h = height.toFloat()
     val reach = Math.hypot(w.toDouble(), h.toDouble()).toFloat()
     for (q in ps) {
       val k = ((t - q.delay) / (1f - q.delay)).coerceIn(0f, 1f)
       if (k <= 0f) continue
-      val e = 1f - (1f - k) * (1f - k)
-      val rad = reach * q.size * 0.28f * (0.3f + e)
+      val rad = reach * q.size * 0.3f * (0.3f + k)
       val a = Math.toRadians(q.angle.toDouble())
-      val x = w + Math.cos(a).toFloat() * reach * q.dist * e
-      val y = Math.sin(a).toFloat() * reach * q.dist * e
+      val x = w + Math.cos(a).toFloat() * reach * q.dist * k
+      val y = Math.sin(a).toFloat() * reach * q.dist * k
       paint.shader = q.shader
-      paint.alpha = (255f * Math.sin(Math.PI * k).toFloat() * 0.55f).toInt()
+      paint.alpha = (255f * minOf(1f, k * 5f) * minOf(1f, (1f - k) * 6f) * 0.55f).toInt()
       cv.save(); cv.translate(x, y); cv.scale(rad, rad); cv.drawCircle(0f, 0f, 1f, paint); cv.restore()
     }
     postInvalidateOnAnimation()
   }
 }
 
-class MainActivity : Activity() {''')
-rep('root.addView(settings, FrameLayout.LayoutParams(-1, -1))', '''root.addView(settings, FrameLayout.LayoutParams(-1, -1))
-smoke = Smoke(this); smoke.elevation = dp(30).toFloat()
-root.addView(smoke, FrameLayout.LayoutParams(-1, -1))''')
+class Reveal(c: Context) : View(c) {
+  private var color = 0
+  private var r = 0f
+  private val paint = Paint()
+  fun show(col: Int, radius: Float) { color = col; r = radius; invalidate() }
+  fun hide() { r = 0f; invalidate() }
+  override fun onDraw(cv: Canvas) {
+    if (r <= 1f) return
+    paint.shader = RadialGradient(width.toFloat(), 0f, r, intArrayOf(color, color, Color.TRANSPARENT), floatArrayOf(0f, 0.88f, 1f), Shader.TileMode.CLAMP)
+    cv.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+  }
+}
 
-# ---------- Colours and theme fade smoothly, with the smoke burst ----------
-rx(r'private fun applyTheme\(\) \{\s*pal = computePal\(\)', '''private var themeReady = false
+class MainActivity : Activity() {''')
+
+# the page keeps one fixed name, so layers can sit underneath it
+rep('root.addView(ScrollView(this).apply { addView(box) }, FrameLayout.LayoutParams(-1, -1).apply { bottomMargin = dp(76) })',
+    '''pageView = ScrollView(this).apply { addView(box) }
+              root.addView(pageView, FrameLayout.LayoutParams(-1, -1).apply { bottomMargin = dp(76) })''')
+s = s.replace('root.getChildAt(1)', 'pageView')
+rep('root.addView(settings, FrameLayout.LayoutParams(-1, -1))', '''root.addView(settings, FrameLayout.LayoutParams(-1, -1))
+reveal = Reveal(this); smoke = Smoke(this)
+reveal2 = Reveal(this); smoke2 = Smoke(this)
+// below every button and card, above the plain background
+root.addView(reveal, 0, FrameLayout.LayoutParams(-1, -1))
+root.addView(smoke, 1, FrameLayout.LayoutParams(-1, -1))
+settings.addView(reveal2, 0, FrameLayout.LayoutParams(-1, -1))
+settings.addView(smoke2, 1, FrameLayout.LayoutParams(-1, -1))''')
+
+# ---------- Theme change travels across the screen with the smoke ----------
+rx(r'private fun applyTheme\(\) \{\s*pal = computePal\(\)', '''private lateinit var pageView: ScrollView
+private var themeReady = false
 private lateinit var smoke: Smoke
+private lateinit var smoke2: Smoke
+private lateinit var reveal: Reveal
+private lateinit var reveal2: Reveal
 private var themeAnim: android.animation.ValueAnimator? = null
 
 private fun blend(a: Pal, b: Pal, t: Float): Pal {
@@ -68,22 +100,48 @@ private fun blend(a: Pal, b: Pal, t: Float): Pal {
     m(a.pri, b.pri), m(a.onPri, b.onPri), m(a.priC, b.priC), m(a.onPriC, b.onPriC), m(a.secC, b.secC), m(a.onSecC, b.onSecC), m(a.line, b.line))
 }
 
+private fun themed(v: View, out: ArrayList<View>) {
+  if (v is Smoke || v is Reveal) return
+  val t = v.tag
+  if (t is String && t != "root" && t != "settings") out.add(v)
+  if (v is ViewGroup) for (i in 0 until v.childCount) themed(v.getChildAt(i), out)
+}
+
+// Every control changes colour at the moment the smoke front reaches it
 private fun applyTheme() {
   val to = computePal()
-  if (!themeReady) { themeReady = true; pal = to; applyFrame(); showPeers(); return }
-  themeAnim?.cancel()
+  themeAnim?.end()
+  if (!themeReady || root.width == 0) { themeReady = true; pal = to; applyFrame(); showPeers(); return }
   val from = pal
-  smoke.burst(intArrayOf(to.pri, to.priC, to.secC, Tones.mix(to.pri, Color.WHITE, 0.4f)))
-  themeAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-    duration = 900
-    interpolator = android.view.animation.DecelerateInterpolator(1.5f)
-    addUpdateListener { pal = blend(from, to, it.animatedValue as Float); applyFrame() }
+  val views = ArrayList<View>(); themed(root, views)
+  val reach = Math.hypot(root.width.toDouble(), root.height.toDouble()).toFloat()
+  val front = reach * 1.2f
+  val total = 1700f; val fade = 260f
+  val base = IntArray(2); root.getLocationInWindow(base)
+  val delays = FloatArray(views.size) {
+    val v = views[it]; val at = IntArray(2); v.getLocationInWindow(at)
+    val cx = at[0] - base[0] + v.width / 2f; val cy = at[1] - base[1] + v.height / 2f
+    (Math.hypot((root.width - cx).toDouble(), cy.toDouble()).toFloat() / front).coerceAtMost(1f) * total
+  }
+  val last = FloatArray(views.size) { -1f }
+  val burst = intArrayOf(to.pri, to.priC, to.secC, Tones.mix(to.pri, Color.WHITE, 0.4f))
+  smoke.burst(burst); smoke2.burst(burst)
+  themeAnim = android.animation.ValueAnimator.ofFloat(0f, total + fade + 200f).apply {
+    duration = (total + fade + 200f).toLong()
+    interpolator = android.view.animation.LinearInterpolator()
+    addUpdateListener {
+      val ms = it.animatedValue as Float
+      val rad = front * (ms / total).coerceAtMost(1f)
+      reveal.show(to.bg, rad); if (settingsOpen) reveal2.show(to.bg, rad)
+      for (i in views.indices) {
+        val k = ((ms - delays[i]) / fade).coerceIn(0f, 1f)
+        if (k != last[i]) { last[i] = k; pal = blend(from, to, k); restyle(views[i]) }
+      }
+      pal = from
+    }
     addListener(object : android.animation.AnimatorListenerAdapter() {
-      var cancelled = false
-      override fun onAnimationCancel(a: android.animation.Animator) { cancelled = true }
       override fun onAnimationEnd(a: android.animation.Animator) {
-        if (cancelled) return
-        pal = to; applyFrame(); showPeers(); if (settingsOpen) renderSettings()
+        pal = to; applyFrame(); reveal.hide(); reveal2.hide(); showPeers(); if (settingsOpen) renderSettings()
       }
     })
     start()
@@ -152,7 +210,7 @@ rx(r'private fun openSettings\(\) \{\s*renderSettings\(\)', '''private fun stagg
 }
 
 private fun entrance() {
-  val box = (root.getChildAt(1) as ScrollView).getChildAt(0) as LinearLayout
+  val box = pageView.getChildAt(0) as LinearLayout
   for (i in 0 until box.childCount) {
     val c = box.getChildAt(i)
     c.alpha = 0f; c.translationY = dp(30).toFloat()
@@ -172,6 +230,161 @@ rep('item.setOnLongClickListener { phoneMenu(ep, item); true }', '''item.setOnLo
                 item.animate().scaleX(1f).scaleY(1f).setDuration(450).setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
               }''')
 rep('air.clear(); names.clear();', 'air.clear(); names.clear(); popped.clear();')
+
+
+# ---------- Ripples start tiny and grow (open button) ----------
+rep('float w = max(res.x, res.y) * 0.07;', 'float w = max(res.x, res.y) * (0.004 + 0.075 * t);')
+rep('float env = exp(-(x * x) / (2.0 * w * w)) * (1.0 - t);', 'float env = exp(-(x * x) / (2.0 * w * w)) * min(1.0, t * 8.0) * (1.0 - t);')
+
+# ---------- Plus menu File button: same ripple, and the picker grows out of the button ----------
+rep('setOnClickListener { showMenu(false); act() }', 'setOnClickListener { grabAt(it); showMenu(false); act() }')
+rx(r'startActivityForResult\(Intent\(Intent\.ACTION_OPEN_DOCUMENT\)\.setType\("\*/\*"\)\.addCategory\(Intent\.CATEGORY_OPENABLE\), 1\)\s*\}\s*item\(',
+   'expandPicker()\n}\nitem(')
+rep('private fun fileName(u: Uri): String {', '''private val menuAt = IntArray(4)
+private fun grabAt(v: View) { v.getLocationInWindow(menuAt); menuAt[2] = v.width; menuAt[3] = v.height }
+
+private fun rippleFrom(cx: Float, cy: Float) {
+  buzz()
+  if (Build.VERSION.SDK_INT < 33) return
+  val shader = RuntimeShader("""
+    uniform shader img; uniform float2 res; uniform float2 c; uniform float t; uniform float amp;
+    half4 main(float2 p) {
+      float2 d = p - c;
+      float len = length(d);
+      float x = len - t * max(res.x, res.y) * 1.3;
+      float w = max(res.x, res.y) * (0.004 + 0.075 * t);
+      float env = exp(-(x * x) / (2.0 * w * w)) * min(1.0, t * 8.0) * (1.0 - t);
+      half4 col = img.eval(p - d / max(len, 0.001) * env * amp);
+      col.rgb += half3(0.2, 0.17, 0.3) * env * col.a;
+      return col;
+    }""")
+  shader.setFloatUniform("res", root.width.toFloat(), root.height.toFloat())
+  shader.setFloatUniform("c", cx, cy)
+  shader.setFloatUniform("amp", dp(50).toFloat())
+  android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+    duration = 900
+    addUpdateListener {
+      shader.setFloatUniform("t", it.animatedValue as Float)
+      root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"))
+    }
+    addListener(object : android.animation.AnimatorListenerAdapter() {
+      override fun onAnimationEnd(a: android.animation.Animator) { root.setRenderEffect(null) }
+    })
+    start()
+  }
+}
+
+private fun expandPicker() {
+  val base = IntArray(2); root.getLocationInWindow(base)
+  val cx = menuAt[0] - base[0] + menuAt[2] / 2f
+  val cy = menuAt[1] - base[1] + menuAt[3] / 2f
+  rippleFrom(cx, cy)
+  root.postDelayed({
+    val go = Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+    try {
+      val o = android.app.ActivityOptions.makeClipRevealAnimation(root, (cx - menuAt[2] / 2f).toInt(), (cy - menuAt[3] / 2f).toInt(), menuAt[2], menuAt[3])
+      startActivityForResult(go, 1, o.toBundle())
+    } catch (e: Exception) { startActivityForResult(go, 1) }
+  }, 40)
+}
+
+private fun fileName(u: Uri): String {''')
+
+# ---------- Settings morphs out of the gear button (no ripple) ----------
+rep(r'head.addView(icon("\u2699\uFE0E") { openSettings() }, LinearLayout.LayoutParams(dp(52), dp(52)))',
+    r'''gear = icon("\u2699\uFE0E") { openSettings() }
+              head.addView(gear, LinearLayout.LayoutParams(dp(52), dp(52)))''')
+rx(r'private fun openSettings\(\) \{.*?private fun closeSettings\(\) \{.*?\n\s*\}\n', '''private lateinit var gear: View
+private var sl = 0f; private var st = 0f; private var sr = 0f; private var sb = 0f; private var srad = 0f
+
+private fun openSettings() {
+  renderSettings(); staggerSettings()
+  settingsOpen = true
+  settings.visibility = View.VISIBLE; settings.alpha = 1f; settings.translationY = 0f
+  morphSettings(true)
+}
+
+private fun closeSettings() { settingsOpen = false; morphSettings(false) }
+
+// The panel is a rounded shape that grows from the gear button to the full screen, and shrinks back into it
+private fun morphSettings(opening: Boolean) {
+  val g = IntArray(2); gear.getLocationInWindow(g)
+  val b = IntArray(2); root.getLocationInWindow(b)
+  val gl = (g[0] - b[0]).toFloat(); val gt = (g[1] - b[1]).toFloat()
+  val btn = floatArrayOf(gl, gt, gl + gear.width, gt + gear.height, gear.width / 2f)
+  val full = floatArrayOf(0f, 0f, root.width.toFloat(), root.height.toFloat(), 0f)
+  val a = if (opening) btn else full
+  val z = if (opening) full else btn
+  val content = (0 until settings.childCount).map { settings.getChildAt(it) }.firstOrNull { it is ScrollView }
+  settings.clipToOutline = true
+  settings.outlineProvider = object : ViewOutlineProvider() {
+    override fun getOutline(v: View, o: Outline) { o.setRoundRect(sl.toInt(), st.toInt(), sr.toInt(), sb.toInt(), srad) }
+  }
+  android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+    duration = 520
+    interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+    addUpdateListener {
+      val t = it.animatedValue as Float
+      sl = a[0] + (z[0] - a[0]) * t; st = a[1] + (z[1] - a[1]) * t
+      sr = a[2] + (z[2] - a[2]) * t; sb = a[3] + (z[3] - a[3]) * t
+      srad = a[4] + (z[4] - a[4]) * t
+      settings.invalidateOutline()
+      content?.alpha = if (opening) ((t - 0.25f) / 0.75f).coerceIn(0f, 1f) else (1f - t * 2f).coerceIn(0f, 1f)
+    }
+    addListener(object : android.animation.AnimatorListenerAdapter() {
+      override fun onAnimationEnd(an: android.animation.Animator) {
+        if (opening) { settings.clipToOutline = false; content?.alpha = 1f }
+        else if (!settingsOpen) settings.visibility = View.GONE
+      }
+    })
+    start()
+  }
+}
+''')
+
+# ---------- More animations ----------
+rep('private fun pick(u: Uri) {', '''private fun pick(u: Uri) {
+  pickInner(u)
+  card.scaleX = 0.9f; card.scaleY = 0.9f
+  card.animate().scaleX(1f).scaleY(1f).setDuration(450).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+}
+
+private var bob: android.animation.ObjectAnimator? = null
+
+private fun pickInner(u: Uri) {''')
+rep('card.minimumHeight = dp(220)', '''card.minimumHeight = dp(220)
+bob?.cancel(); label.translationY = 0f
+if (hint) bob = android.animation.ObjectAnimator.ofFloat(label, View.TRANSLATION_Y, 0f, -dp(14).toFloat()).apply {
+  duration = 700; repeatMode = android.animation.ValueAnimator.REVERSE; repeatCount = android.animation.ValueAnimator.INFINITE
+  interpolator = android.view.animation.AccelerateDecelerateInterpolator(); start()
+}''')
+rep('confirm.visibility = if (t.isNullOrBlank()) View.GONE else View.VISIBLE', '''val want = if (t.isNullOrBlank()) View.GONE else View.VISIBLE
+                  if (confirm.visibility != want) {
+                    confirm.visibility = want
+                    if (want == View.VISIBLE) {
+                      confirm.alpha = 0f; confirm.translationY = dp(16).toFloat()
+                      confirm.animate().alpha(1f).translationY(0f).setDuration(300).setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+                    }
+                  }''')
+rep('if (click != null) r.setOnClickListener { click() }', 'if (click != null) { r.setOnClickListener { click() }; pressy(r) }')
+rep('if (ev.action == MotionEvent.ACTION_UP) { if (startY - ev.rawY > dp(50)) swipeSend() else v.performClick() }', '''if (ev.action == MotionEvent.ACTION_MOVE) {
+                  val d = (startY - ev.rawY).coerceIn(0f, dp(200).toFloat())
+                  card.translationY = -d * 0.45f; card.scaleX = 1f - d / dp(2400); card.scaleY = 1f + d / dp(1800)
+                }
+                if (ev.action == MotionEvent.ACTION_UP || ev.action == MotionEvent.ACTION_CANCEL) {
+                  val up = startY - ev.rawY
+                  val go = ev.action == MotionEvent.ACTION_UP && up > dp(50)
+                  if (go) swipeSend()
+                  if (!go || !sending) {
+                    if (ev.action == MotionEvent.ACTION_UP && up < dp(8)) v.performClick()
+                    card.animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(420).setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
+                  }
+                }''')
+rep('root.post { entrance() }', '''root.post { entrance() }
+root.post {
+  root.findViewWithTag<View>("bar")?.let { it.translationY = dp(90).toFloat(); it.animate().translationY(0f).setStartDelay(250).setDuration(520).setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start() }
+  root.findViewWithTag<View>("fab")?.let { it.scaleX = 0f; it.scaleY = 0f; it.animate().scaleX(1f).scaleY(1f).setStartDelay(550).setDuration(500).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start() }
+}''')
 
 open(p, 'w', encoding='utf-8').write(s)
 print('animation patch applied')
