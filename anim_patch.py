@@ -77,10 +77,10 @@ rep('root.addView(ScrollView(this).apply { addView(box) }, FrameLayout.LayoutPar
               root.addView(pageView, FrameLayout.LayoutParams(-1, -1).apply { bottomMargin = dp(76) })''')
 s = s.replace('root.getChildAt(1)', 'pageView')
 rep('root.addView(settings, FrameLayout.LayoutParams(-1, -1))', '''root.addView(settings, FrameLayout.LayoutParams(-1, -1))
-reveal = Reveal(this); smoke = Smoke(this)
+bgReveal = Reveal(this); smoke = Smoke(this)
 reveal2 = Reveal(this); smoke2 = Smoke(this)
 // below every button and card, above the plain background
-root.addView(reveal, 0, FrameLayout.LayoutParams(-1, -1))
+root.addView(bgReveal, 0, FrameLayout.LayoutParams(-1, -1))
 root.addView(smoke, 1, FrameLayout.LayoutParams(-1, -1))
 settings.addView(reveal2, 0, FrameLayout.LayoutParams(-1, -1))
 settings.addView(smoke2, 1, FrameLayout.LayoutParams(-1, -1))''')
@@ -90,7 +90,7 @@ rx(r'private fun applyTheme\(\) \{\s*pal = computePal\(\)', '''private lateinit 
 private var themeReady = false
 private lateinit var smoke: Smoke
 private lateinit var smoke2: Smoke
-private lateinit var reveal: Reveal
+private lateinit var bgReveal: Reveal
 private lateinit var reveal2: Reveal
 private var themeAnim: android.animation.ValueAnimator? = null
 
@@ -132,7 +132,7 @@ private fun applyTheme() {
     addUpdateListener {
       val ms = it.animatedValue as Float
       val rad = front * (ms / total).coerceAtMost(1f)
-      reveal.show(to.bg, rad); if (settingsOpen) reveal2.show(to.bg, rad)
+      bgReveal.show(to.bg, rad); if (settingsOpen) reveal2.show(to.bg, rad)
       for (i in views.indices) {
         val k = ((ms - delays[i]) / fade).coerceIn(0f, 1f)
         if (k != last[i]) { last[i] = k; pal = blend(from, to, k); restyle(views[i]) }
@@ -141,7 +141,7 @@ private fun applyTheme() {
     }
     addListener(object : android.animation.AnimatorListenerAdapter() {
       override fun onAnimationEnd(a: android.animation.Animator) {
-        pal = to; applyFrame(); reveal.hide(); reveal2.hide(); showPeers(); if (settingsOpen) renderSettings()
+        pal = to; applyFrame(); bgReveal.hide(); reveal2.hide(); showPeers(); if (settingsOpen) renderSettings()
       }
     })
     start()
