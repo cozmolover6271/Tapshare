@@ -3,21 +3,32 @@ p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
 s = open(p, encoding='utf-8', errors='surrogatepass').read()
 DRY = bool(os.environ.get('DRYRUN'))
 
+def bal(txt):
+    return txt.count('{') - txt.count('}')
+
+def check_delta(label, b0, b1):
+    if b1 != b0:
+        print(f'BRACE DELTA {b1 - b0:+d} at: {label[:70]}')
+
 def rep(old, new):
     global s
     if s.count(old) != 1:
         if DRY:
             print('DRYRUN skipped:', old[:70]); return
         raise SystemExit('PATCH FAILED at: ' + old[:90])
+    b0 = bal(s)
     s = s.replace(old, new)
+    check_delta(old, b0, bal(s))
 
 def rx(pattern, new, flags=re.S):
     global s
+    b0 = bal(s)
     s, n = re.subn(pattern, lambda m: new, s, count=1, flags=flags)
     if n != 1:
         if DRY:
             print('DRYRUN skipped:', pattern[:70]); return
         raise SystemExit('PATCH FAILED at: ' + pattern[:90])
+    check_delta(pattern, b0, bal(s))
 
 def replace_fn(name, new_code):
     global s
@@ -41,7 +52,9 @@ def replace_fn(name, new_code):
                 break
     if end is None:
         raise SystemExit(f'PATCH FAILED finding end of fn: {name}')
+    b0 = bal(s)
     s = s[:start] + new_code + s[end:]
+    check_delta(f'fn:{name}', b0, bal(s))
 
 # ---------- Smoke, and a layer that paints the new background as the smoke passes ----------
 rep('class MainActivity : Activity() {', '''class Smoke(c: Context) : View(c) {
@@ -636,7 +649,7 @@ root.post {
   root.findViewWithTag<View>("fab")?.let { it.scaleX = 0f; it.scaleY = 0f; it.animate().scaleX(1f).scaleY(1f).setStartDelay(550).setDuration(500).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start() }
 }''')
 
-if s.count('{') != s.count('}'):
+if bal(s) != 0:
     raise SystemExit(f"BRACE MISMATCH in {p}: {{={s.count('{')} vs }}={s.count('}')}")
 
 open(p, 'w', encoding='utf-8', errors='surrogatepass').write(s)
