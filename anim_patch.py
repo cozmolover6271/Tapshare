@@ -418,7 +418,7 @@ private fun morphSettings(opening: Boolean) {
   val z = if (opening) full else btn
   val content = (0 until settings.childCount).map { settings.getChildAt(it) }.firstOrNull { it is ScrollView }
   val badge = settingsIconBadge ?: TextView(this).apply {
-    text = "\u2699\uFE0E"
+    text = "\U0001F4C4"
     textSize = 26f
     gravity = Gravity.CENTER
     translationZ = dp(35).toFloat()
