@@ -1,0 +1,1857 @@
+name: Build TapShare PC
+"on":
+  workflow_dispatch:
+  push:
+    paths-ignore:
+      - 'tapshare_pc.py'
+      - '.github/workflows/build-pc.yml'
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      -
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      -
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      -
+        name: Keep the same signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: tapshare-debug-keystore
+      -
+        name: Create project
+        run: |
+          mkdir -p app/src/main/res/drawable app/src/main/java/com/tapdrop app/src/main/res/xml app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8\n' > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.tapdrop'
+            compileSdk 34
+            defaultConfig { applicationId 'com.tapdrop'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies { implementation 'com.google.android.gms:play-services-nearby:19.3.0' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.NFC"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.BLUETOOTH"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_SCAN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-feature android:name="android.hardware.nfc.hce" android:required="true"/>
+            <application android:label="TapShare" android:icon="@drawable/icon"
+              android:theme="@style/T">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:launchMode="singleTask"
+                  android:windowSoftInputMode="adjustResize"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+                <intent-filter>
+                  <action android:name="android.intent.action.SEND"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:mimeType="*/*"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.nfc.action.NDEF_DISCOVERED"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:scheme="tapshare"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".FlowService" android:exported="false"
+                  android:foregroundServiceType="connectedDevice"/>
+              <service android:name=".TokenService" android:exported="true"
+                  android:permission="android.permission.BIND_NFC_SERVICE">
+                <intent-filter><action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE"/></intent-filter>
+                <meta-data android:name="android.nfc.cardemulation.host_apdu_service" android:resource="@xml/apdu"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="nfc">TapShare sharing</string></resources>
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources><style name="T" parent="android:Theme.Material.NoActionBar">
+            <item name="android:windowIsTranslucent">true</item>
+            <item name="android:windowBackground">@android:color/transparent</item>
+          </style></resources>
+          EOF
+
+          cat > app/src/main/res/xml/apdu.xml <<'EOF'
+          <host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:description="@string/nfc" android:requireDeviceUnlock="false">
+            <aid-group android:category="other" android:description="@string/nfc">
+              <aid-filter android:name="F0544150534852"/>
+              <aid-filter android:name="D2760000850101"/>
+            </aid-group>
+          </host-apdu-service>
+          EOF
+
+          cat > app/src/main/java/com/tapdrop/TokenService.kt <<'EOF'
+          package com.tapdrop
+          import android.nfc.NdefMessage
+          import android.nfc.NdefRecord
+          import android.nfc.cardemulation.HostApduService
+          import android.os.Bundle
+          import android.os.SystemClock
+
+          class TokenService : HostApduService() {
+            companion object { @Volatile var token: String? = null; @Volatile var onTapped: (() -> Unit)? = null; @Volatile var tappedAt = 0L }
+            private var tagMode = false
+            private var selected = ByteArray(0)
+            private val ok = byteArrayOf(0x90.toByte(), 0x00)
+            private val no = byteArrayOf(0x6A, 0x82.toByte())
+            private fun bytes(vararg v: Int) = ByteArray(v.size) { v[it].toByte() }
+
+            override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray {
+              val t = token ?: return no
+              if (apdu.size < 5) return no
+              val ins = apdu[1].toInt() and 0xFF
+              if (ins == 0xA4 && apdu[2].toInt() == 4) {
+                tappedAt = SystemClock.uptimeMillis()
+                tagMode = apdu[5] == 0xD2.toByte()
+                onTapped?.invoke()
+                return if (tagMode) ok else t.toByteArray() + ok
+              }
+              if (!tagMode) return no
+              if (ins == 0xA4 && apdu.size >= 7) {
+                val msg = NdefMessage(arrayOf(NdefRecord.createUri("tapshare://t/$t"),
+                  NdefRecord.createApplicationRecord("com.tapdrop"))).toByteArray()
+                selected = when (apdu[6].toInt()) {
+                  0x03 -> bytes(0, 15, 0x20, 0, 0xFF, 0, 0xFF, 4, 6, 0xE1, 4, 4, 0, 0, 0xFF)
+                  0x04 -> bytes(msg.size shr 8, msg.size and 0xFF) + msg
+                  else -> return no
+                }
+                return ok
+              }
+              if (ins == 0xB0) {
+                val from = ((apdu[2].toInt() and 0xFF) shl 8) or (apdu[3].toInt() and 0xFF)
+                if (from > selected.size) return no
+                var n = apdu[4].toInt() and 0xFF
+                if (n == 0) n = 256
+                return selected.copyOfRange(from, minOf(selected.size, from + n)) + ok
+              }
+              return no
+            }
+            override fun onDeactivated(reason: Int) { tagMode = false }
+          }
+          EOF
+
+          cat > app/src/main/java/com/tapdrop/FlowService.kt <<'EOF'
+          package com.tapdrop
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.net.wifi.WifiManager
+          import android.os.IBinder
+          import android.os.PowerManager
+
+          // Keeps the process alive and the radios awake while Flow mode is open,
+          // so Android doesn't kill the connection when the app is in the background.
+          class FlowService : Service() {
+            private var cpu: PowerManager.WakeLock? = null
+            private var wifi: WifiManager.WifiLock? = null
+
+            override fun onBind(i: Intent?): IBinder? = null
+
+            override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+              val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+              manager.createNotificationChannel(NotificationChannel("flow", "Flow mode connection", NotificationManager.IMPORTANCE_LOW))
+              val open = PendingIntent.getActivity(this, 0,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE)
+              val note = Notification.Builder(this, "flow").setSmallIcon(R.drawable.icon)
+                .setContentTitle("TapShare Flow mode").setContentText("Keeping your phones connected")
+                .setContentIntent(open).setOngoing(true).build()
+              try {
+                startForeground(2, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+              } catch (e: Exception) {
+                stopSelf(); return START_NOT_STICKY
+              }
+              if (cpu == null) try {
+                cpu = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tapshare:flow")
+                  .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
+              } catch (e: Exception) {}
+              if (wifi == null) try {
+                wifi = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+                  .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "tapshare:flow")
+                  .apply { setReferenceCounted(false); acquire() }
+              } catch (e: Exception) {}
+              return START_NOT_STICKY
+            }
+
+            override fun onTaskRemoved(rootIntent: Intent?) { stopSelf() }
+
+            override fun onDestroy() {
+              try { cpu?.let { if (it.isHeld) it.release() } } catch (e: Exception) {}
+              try { wifi?.let { if (it.isHeld) it.release() } } catch (e: Exception) {}
+              super.onDestroy()
+            }
+          }
+          EOF
+
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#6C4DFF" android:pathData="M30,4H78A26,26 0,0 1,104 30V78A26,26 0,0 1,78 104H30A26,26 0,0 1,4 78V30A26,26 0,0 1,30 4Z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M54,24L74,48H61V70H47V48H34Z"/>
+            <path android:strokeColor="#FFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M30,75Q54,93 78,75"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/java/com/tapdrop/MainActivity.kt <<'EOF'
+          package com.tapdrop
+          import android.Manifest.permission.*
+          import android.app.Activity
+          import android.content.*
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.nfc.NfcAdapter
+          import android.nfc.Tag
+          import android.nfc.tech.IsoDep
+          import android.os.*
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.text.InputFilter
+          import android.view.*
+          import android.widget.*
+          import com.google.android.gms.nearby.Nearby
+          import com.google.android.gms.nearby.connection.*
+          import org.json.JSONObject
+
+          class Pal(val dark: Boolean, val bg: Int, val sc: Int, val sch: Int, val schh: Int,
+                    val on: Int, val onv: Int, val pri: Int, val onPri: Int, val priC: Int, val onPriC: Int,
+                    val secC: Int, val onSecC: Int, val line: Int)
+
+          object Tones {
+            val names = listOf("Violet", "Blue", "Teal", "Green", "Orange", "Rose")
+            val hues = floatArrayOf(255f, 215f, 175f, 130f, 28f, 340f)
+
+            fun hsl(h: Float, s: Float, l: Float): Int {
+              val c = (1f - Math.abs(2f * l - 1f)) * s
+              val x = c * (1f - Math.abs((h / 60f) % 2f - 1f))
+              val m = l - c / 2f
+              val r: Float; val g: Float; val b: Float
+              when {
+                h < 60f -> { r = c; g = x; b = 0f }
+                h < 120f -> { r = x; g = c; b = 0f }
+                h < 180f -> { r = 0f; g = c; b = x }
+                h < 240f -> { r = 0f; g = x; b = c }
+                h < 300f -> { r = x; g = 0f; b = c }
+                else -> { r = c; g = 0f; b = x }
+              }
+              return Color.rgb(Math.round((r + m) * 255f), Math.round((g + m) * 255f), Math.round((b + m) * 255f))
+            }
+
+            fun mix(a: Int, b: Int, t: Float) = Color.rgb(
+              Math.round(Color.red(a) + (Color.red(b) - Color.red(a)) * t),
+              Math.round(Color.green(a) + (Color.green(b) - Color.green(a)) * t),
+              Math.round(Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t))
+
+            fun seeded(dark: Boolean, h: Float): Pal = if (dark)
+              Pal(true, hsl(h, .20f, .07f), hsl(h, .16f, .11f), hsl(h, .16f, .15f), hsl(h, .15f, .19f),
+                hsl(h, .20f, .90f), hsl(h, .12f, .74f), hsl(h, .90f, .80f), hsl(h, .60f, .20f), hsl(h, .45f, .30f), hsl(h, .90f, .90f),
+                hsl(h, .22f, .28f), hsl(h, .35f, .90f), hsl(h, .10f, .55f))
+            else
+              Pal(false, hsl(h, .40f, .97f), hsl(h, .25f, .94f), hsl(h, .25f, .91f), hsl(h, .22f, .88f),
+                hsl(h, .20f, .10f), hsl(h, .10f, .30f), hsl(h, .55f, .42f), Color.WHITE, hsl(h, .90f, .90f), hsl(h, .70f, .18f),
+                hsl(h, .45f, .90f), hsl(h, .40f, .15f), hsl(h, .08f, .50f))
+
+            // Material You colours from the wallpaper (Android 12 and newer)
+            fun dynamic(ctx: Context, dark: Boolean): Pal {
+              fun c(id: Int) = ctx.getColor(id)
+              return if (dark) {
+                val n9 = c(android.R.color.system_neutral1_900); val n8 = c(android.R.color.system_neutral1_800); val n7 = c(android.R.color.system_neutral1_700)
+                Pal(true, n9, mix(n9, n8, .7f), n8, mix(n8, n7, .6f),
+                  c(android.R.color.system_neutral1_100), c(android.R.color.system_neutral2_200),
+                  c(android.R.color.system_accent1_200), c(android.R.color.system_accent1_800), c(android.R.color.system_accent1_700), c(android.R.color.system_accent1_100),
+                  c(android.R.color.system_accent2_700), c(android.R.color.system_accent2_100), c(android.R.color.system_neutral2_400))
+              } else {
+                val n50 = c(android.R.color.system_neutral1_50); val n100 = c(android.R.color.system_neutral1_100)
+                Pal(false, c(android.R.color.system_neutral1_10), n50, mix(n50, n100, .5f), n100,
+                  c(android.R.color.system_neutral1_900), c(android.R.color.system_neutral2_700),
+                  c(android.R.color.system_accent1_600), c(android.R.color.system_accent1_0), c(android.R.color.system_accent1_100), c(android.R.color.system_accent1_900),
+                  c(android.R.color.system_accent2_100), c(android.R.color.system_accent2_900), c(android.R.color.system_neutral2_500))
+              }
+            }
+          }
+
+          // Expressive switch: the knob grows when on and springs into place.
+          class Tog(c: Context) : View(c) {
+            var on = false
+            var trackOn = 0; var trackOff = 0; var knobOn = 0; var knobOff = 0; var edge = 0
+            var listener: ((Boolean) -> Unit)? = null
+            private var p = 0f
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val d = c.resources.displayMetrics.density
+            init { isClickable = true; setOnClickListener { put(!on, true) } }
+            fun put(v: Boolean, animate: Boolean) {
+              on = v
+              if (!animate) { p = if (v) 1f else 0f; invalidate(); return }
+              android.animation.ValueAnimator.ofFloat(p, if (v) 1f else 0f).apply {
+                duration = 320
+                interpolator = android.view.animation.OvershootInterpolator(2f)
+                addUpdateListener { p = it.animatedValue as Float; invalidate() }
+                start()
+              }
+              listener?.invoke(v)
+            }
+            override fun onMeasure(w: Int, h: Int) { setMeasuredDimension((52 * d).toInt(), (32 * d).toInt()) }
+            override fun onDraw(cv: Canvas) {
+              val t = p.coerceIn(0f, 1f)
+              val w = width.toFloat(); val h = height.toFloat()
+              paint.style = Paint.Style.FILL; paint.color = Tones.mix(trackOff, trackOn, t)
+              cv.drawRoundRect(0f, 0f, w, h, h / 2, h / 2, paint)
+              if (t < 1f) {
+                paint.style = Paint.Style.STROKE; paint.strokeWidth = 2 * d; paint.color = edge
+                paint.alpha = ((1 - t) * 255).toInt()
+                cv.drawRoundRect(d, d, w - d, h - d, h / 2 - d, h / 2 - d, paint)
+              }
+              paint.style = Paint.Style.FILL; paint.color = Tones.mix(knobOff, knobOn, t)
+              cv.drawCircle(h / 2 + (w - h) * p, h / 2, (8f + 4f * t) * d, paint)
+            }
+          }
+
+          class Rings(c: Context) : View(c) {
+            private var mode = 0
+            private var since = 0L
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+            private var endedAt = 0L
+            var tint = 0
+            var alt = Color.WHITE
+              fun go(m: Int) {
+                if (m == 0) { if (mode != 0 && endedAt == 0L) endedAt = SystemClock.uptimeMillis() }
+                else { mode = m; since = SystemClock.uptimeMillis(); endedAt = 0L }
+                invalidate()
+              }
+            override fun onDraw(cv: Canvas) {
+              if (mode == 0) return
+              val fade = if (endedAt == 0L) 1f else 1f - (SystemClock.uptimeMillis() - endedAt) / 900f
+              if (fade <= 0f) { mode = 0; endedAt = 0L; return }
+              val t = SystemClock.uptimeMillis() - since
+              val w = width.toFloat(); val h = height.toFloat()
+              val k = minOf(1f, t / 500f)
+              val cy = when (mode) { 1 -> h * 0.4f; 2 -> h * 0.4f * (1 - k); else -> 0f }
+              for (i in 0..3) {
+                var f = ((t % 1600) / 1600f + i / 4f) % 1f
+                if (mode == 2 || mode == 3) f = 1 - f
+                paint.strokeWidth = 8f; paint.color = if (tint != 0) tint else 0xFF8F75FF.toInt(); paint.alpha = ((1 - f) * 150 * fade).toInt()
+                cv.drawCircle(w / 2, cy, f * w * 0.85f, paint)
+              }
+              if (mode >= 3) for (i in 0 until 70) {
+                val a = Math.PI * (i + 0.5) / 70
+                var f = (t / 520f + i * 0.37f) % 1f
+                if (mode == 3) f = 1 - f
+                val near = f * h * 1.1f; val far = near + h * 0.16f * (0.3f + f)
+                val x = Math.cos(a).toFloat(); val y = Math.sin(a).toFloat()
+                paint.strokeWidth = 3f + 6f * f
+                paint.color = if (i % 3 == 0) alt else 0xFF7DE3FF.toInt()
+                paint.alpha = ((60 + 180 * f) * fade).toInt()
+                cv.drawLine(w / 2 + x * near, y * near, w / 2 + x * far, y * far, paint)
+              }
+              postInvalidateOnAnimation()
+            }
+          }
+
+          class MainActivity : Activity() {
+            private val id = "com.tapdrop"
+            private val channel = "com.tapdrop.air"
+            private val nearby by lazy { Nearby.getConnectionsClient(this) }
+            private val nfc by lazy { NfcAdapter.getDefaultAdapter(this) }
+            private val prefs by lazy { getSharedPreferences("tapshare", MODE_PRIVATE) }
+            // Unique per install, so two phones of the same model never look identical to each other.
+            private val me by lazy {
+              val saved = prefs.getString("uid", null)
+                ?: java.util.UUID.randomUUID().toString().take(4).also { prefs.edit().putString("uid", it).apply() }
+              Build.MODEL + "#" + saved
+            }
+            private val handler = Handler(Looper.getMainLooper())
+            private val uid get() = me.substringAfter('#')
+            private var pal: Pal = Tones.seeded(true, 255f)
+            private lateinit var settings: FrameLayout
+            private lateinit var settingsList: LinearLayout
+            private var settingsOpen = false
+            private val auto get() = prefs.getBoolean("auto", true)
+            private val trust get() = prefs.getBoolean("trust", true)
+            private lateinit var status: TextView
+            private lateinit var card: LinearLayout
+            private lateinit var picture: ImageView
+            private lateinit var label: TextView
+            private lateinit var input: EditText
+            private lateinit var rings: Rings
+            private lateinit var root: FrameLayout
+            private val found = HashMap<String, String>()
+            private var wanted: String? = null
+            private var scanning = false
+            private var attempt = 0
+            private var reveal: (() -> Unit)? = null
+            private var file: Uri? = null
+            private var open: Intent? = null
+            private var wireless = false
+            private var peer: String? = null
+            private var lastName: String? = null
+            private var redial: String? = null
+            private var tapTarget: String? = null
+            private val air = LinkedHashMap<String, String>()
+            private val names = HashMap<String, String>()
+            private var connectingAt = 0L
+            private var lastSeen = 0L
+            private var tick = 0
+            private lateinit var flow: LinearLayout
+            private lateinit var peers: LinearLayout
+            private lateinit var devices: LinearLayout
+            private lateinit var tapTab: Button
+            private lateinit var airTab: Button
+            private var sending = false
+            private var busy = false
+            private var resumed = false
+            private var meta: JSONObject? = null
+            private var incoming: Payload? = null
+
+            private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+            private fun round(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(24).toFloat() }
+            private fun pretty(n: String?) = n?.substringBefore('#') ?: "phone"
+            private fun connecting() = connectingAt != 0L && SystemClock.uptimeMillis() - connectingAt < 20000
+            private fun <T : View> role(v: T, r: String): T { v.tag = r; restyle(v); return v }
+
+            private fun walk(v: View) {
+              restyle(v)
+              if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+
+            private fun restyle(v: View) {
+              when (v.tag) {
+                "root", "settings" -> v.setBackgroundColor(pal.bg)
+                "title" -> (v as TextView).apply { setTextColor(pal.on); typeface = Typeface.DEFAULT_BOLD; letterSpacing = -0.02f }
+                "status", "desc", "muted", "ver" -> (v as TextView).setTextColor(pal.onv)
+                "label" -> (v as TextView).setTextColor(pal.on)
+                "section" -> (v as TextView).apply { setTextColor(pal.pri); typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.04f }
+                "action" -> (v as TextView).apply { setTextColor(pal.pri); typeface = Typeface.DEFAULT_BOLD }
+                "panel" -> v.background = GradientDrawable().apply { setColor(pal.sc); cornerRadius = dp(28).toFloat() }
+                "card" -> v.background = round(pal.sch)
+                "icon" -> (v as TextView).apply {
+                  setTextColor(pal.onSecC)
+                  background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(pal.secC) }
+                }
+                "bar" -> v.background = GradientDrawable().apply {
+                  setColor(pal.sc)
+                  val r = dp(28).toFloat()
+                  cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                }
+                "input" -> (v as EditText).apply {
+                  background = GradientDrawable().apply {
+                    setColor(pal.schh); cornerRadius = dp(20).toFloat()
+                    if (hasFocus()) setStroke(dp(2), pal.pri)
+                  }
+                  setPadding(dp(18), dp(14), dp(18), dp(14)); setTextColor(pal.on); setHintTextColor(pal.onv)
+                }
+                "switch" -> (v as Tog).apply {
+                  trackOn = pal.pri; trackOff = pal.schh; knobOn = pal.onPri; knobOff = pal.line; edge = pal.line; invalidate()
+                }
+                "filled", "tonal", "text", "tab0", "tab1" -> {
+                  val b = v as Button
+                  val kind = b.tag as String
+                  val sel = when (kind) { "tab0" -> !wireless; "tab1" -> wireless; else -> false }
+                  val (fill, ink) = when (kind) {
+                    "filled" -> pal.pri to pal.onPri
+                    "tonal" -> pal.secC to pal.onSecC
+                    "text" -> Color.TRANSPARENT to pal.pri
+                    else -> if (sel) pal.secC to pal.onSecC else Color.TRANSPARENT to pal.onv
+                  }
+                  b.background = GradientDrawable().apply {
+                    setColor(fill); cornerRadius = if (b.height > 0) b.height / 2f else dp(28).toFloat()
+                  }
+                  b.setTextColor(ink)
+                  b.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                }
+              }
+            }
+
+            // Expressive press: the shape morphs from a pill to a softer rectangle and the control squishes, then springs back.
+            private fun pressy(v: View) {
+              v.setOnTouchListener { x, ev ->
+                val down = ev.action == MotionEvent.ACTION_DOWN
+                if (down || ev.action == MotionEvent.ACTION_UP || ev.action == MotionEvent.ACTION_CANCEL) {
+                  val bg = x.background as? GradientDrawable
+                  if (bg != null && bg.shape == GradientDrawable.RECTANGLE) {
+                    val to = if (down) dp(14).toFloat() else maxOf(x.height, 1) / 2f
+                    android.animation.ValueAnimator.ofFloat(bg.cornerRadius, to).apply {
+                      duration = if (down) 120L else 320L
+                      interpolator = if (down) android.view.animation.DecelerateInterpolator() else android.view.animation.OvershootInterpolator(2f)
+                      addUpdateListener { bg.cornerRadius = it.animatedValue as Float }
+                      start()
+                    }
+                  }
+                  x.animate().scaleX(if (down) 0.96f else 1f).scaleY(if (down) 0.96f else 1f)
+                    .setDuration(if (down) 120L else 320L)
+                    .setInterpolator(if (down) android.view.animation.DecelerateInterpolator() else android.view.animation.OvershootInterpolator(3f))
+                    .start()
+                }
+                false
+              }
+            }
+
+            private fun button(t: String, kind: String, click: () -> Unit) = Button(this).apply {
+              text = t; isAllCaps = false; textSize = 17f; stateListAnimator = null; tag = kind
+              setOnClickListener { click() }
+              layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) }
+              pressy(this); restyle(this)
+            }
+
+            private fun icon(glyph: String, click: () -> Unit) = role(TextView(this).apply {
+              text = glyph; textSize = 22f; gravity = Gravity.CENTER
+              setOnClickListener { click() }
+              pressy(this)
+            }, "icon")
+
+            private fun computePal(): Pal {
+              val mode = prefs.getInt("mode", 2)
+              val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+              val dark = when (mode) { 1 -> false; 2 -> true; else -> night }
+              val accent = prefs.getInt("accent", 1)
+              return if (accent == 0 && Build.VERSION.SDK_INT >= 31) Tones.dynamic(this, dark)
+              else Tones.seeded(dark, Tones.hues[(accent - 1).coerceIn(0, Tones.hues.size - 1)])
+            }
+
+            private fun applyTheme() {
+              pal = computePal()
+              rings.tint = if (prefs.getBoolean("tintfx", false)) pal.pri else 0
+              rings.alt = if (pal.dark) Color.WHITE else pal.pri
+              try {
+                window.statusBarColor = pal.bg; window.navigationBarColor = pal.bg
+                if (Build.VERSION.SDK_INT >= 30) {
+                  val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                  window.insetsController?.setSystemBarsAppearance(if (pal.dark) 0 else light, light)
+                }
+              } catch (e: Exception) {}
+              walk(root)
+              showPeers()
+            }
+
+            override fun onConfigurationChanged(c: android.content.res.Configuration) {
+              super.onConfigurationChanged(c)
+              if (prefs.getInt("mode", 2) == 0 && ::root.isInitialized) applyTheme()
+            }
+
+            private fun buzz() { if (prefs.getBoolean("haptic", true)) card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+
+            private fun applyKeepOn() {
+              if (wireless && prefs.getBoolean("keepon", true)) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+              else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+
+            private fun applyFlowToken() {
+              if (wireless) TokenService.token = if (prefs.getBoolean("nfctap", true)) "F" + uid else null
+            }
+
+            private fun askPermissions() {
+              val p = mutableListOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
+              if (Build.VERSION.SDK_INT >= 31) p += listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT)
+              if (Build.VERSION.SDK_INT >= 33) p += NEARBY_WIFI_DEVICES
+              if (Build.VERSION.SDK_INT >= 33) p += POST_NOTIFICATIONS
+              requestPermissions(p.toTypedArray(), 2)
+            }
+
+            // ---- Settings screen
+            private fun openSettings() {
+              renderSettings()
+              settingsOpen = true
+              settings.visibility = View.VISIBLE
+              settings.alpha = 0f; settings.translationY = dp(60).toFloat()
+              settings.animate().alpha(1f).translationY(0f).setDuration(320)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+            }
+
+            private fun closeSettings() {
+              settingsOpen = false
+              settings.animate().alpha(0f).translationY(dp(60).toFloat()).setDuration(220)
+                .withEndAction { if (!settingsOpen) settings.visibility = View.GONE }.start()
+            }
+
+            private fun row(title: String, sub: String?, end: View?, click: (() -> Unit)?): LinearLayout {
+              val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(12), 0, dp(12)) }
+              val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+              texts.addView(role(TextView(this).apply { text = title; textSize = 16f }, "label"))
+              if (sub != null) texts.addView(role(TextView(this).apply { text = sub; textSize = 13f }, "muted"))
+              r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+              if (end != null) r.addView(end)
+              if (click != null) r.setOnClickListener { click() }
+              return r
+            }
+
+            private fun toggle(title: String, sub: String?, key: String, def: Boolean, after: (Boolean) -> Unit = {}): LinearLayout {
+              val sw = role(Tog(this).apply { put(prefs.getBoolean(key, def), false) }, "switch")
+              sw.listener = { v -> prefs.edit().putBoolean(key, v).apply(); after(v) }
+              return row(title, sub, sw) { sw.put(!sw.on, true) }
+            }
+
+            private fun segmented(opts: List<String>, sel: Int, pick: (Int) -> Unit): LinearLayout {
+              val g = LinearLayout(this).apply { setPadding(0, dp(8), 0, dp(8)) }
+              val last = opts.size - 1
+              opts.forEachIndexed { i, o ->
+                val chosen = i == sel
+                val big = dp(28).toFloat(); val small = dp(6).toFloat()
+                val left = if (i == 0) big else small
+                val right = if (i == last) big else small
+                val t = TextView(this).apply {
+                  text = o; textSize = 15f; gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD
+                  setTextColor(if (chosen) pal.onPri else pal.onv)
+                  background = GradientDrawable().apply {
+                    setColor(if (chosen) pal.pri else pal.schh)
+                    cornerRadii = floatArrayOf(left, left, right, right, right, right, left, left)
+                  }
+                  setOnClickListener { pick(i) }
+                }
+                g.addView(t, LinearLayout.LayoutParams(0, dp(44), 1f).apply { if (i > 0) leftMargin = dp(2) })
+              }
+              return g
+            }
+
+            private fun swatches(): HorizontalScrollView {
+              val cur = prefs.getInt("accent", 1)
+              val strip = LinearLayout(this).apply { setPadding(0, dp(8), 0, dp(8)) }
+              val items = ArrayList<Int>()
+              if (Build.VERSION.SDK_INT >= 31) items.add(0)
+              for (k in 1..Tones.hues.size) items.add(k)
+              for (a in items) {
+                val dot = TextView(this).apply {
+                  gravity = Gravity.CENTER; textSize = 18f; setTextColor(Color.WHITE)
+                  text = if (a == cur) "\u2713" else ""
+                  background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    if (a == 0) {
+                      gradientType = GradientDrawable.SWEEP_GRADIENT
+                      colors = intArrayOf(this@MainActivity.getColor(android.R.color.system_accent1_300), this@MainActivity.getColor(android.R.color.system_accent3_300),
+                        this@MainActivity.getColor(android.R.color.system_accent2_300), this@MainActivity.getColor(android.R.color.system_accent1_300))
+                    } else setColor(Tones.hsl(Tones.hues[a - 1], .85f, .55f))
+                    if (a == cur) setStroke(dp(3), pal.on)
+                  }
+                  setOnClickListener { prefs.edit().putInt("accent", a).apply(); applyTheme(); renderSettings() }
+                }
+                strip.addView(dot, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(12) })
+              }
+              return HorizontalScrollView(this).apply { addView(strip); isHorizontalScrollBarEnabled = false }
+            }
+
+            private fun section(title: String, vararg rows: View) {
+              settingsList.addView(role(TextView(this).apply { text = title; textSize = 14f; setPadding(dp(8), dp(24), 0, dp(8)) }, "section"))
+              val p = role(LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }, "panel")
+              for (r in rows) p.addView(r)
+              settingsList.addView(p, LinearLayout.LayoutParams(-1, -2))
+            }
+
+            private fun renderSettings() {
+              settingsList.removeAllViews()
+              val mode = prefs.getInt("mode", 2)
+              section("Appearance",
+                row("Theme", "Follow your phone, or pick one", null, null),
+                segmented(listOf("System", "Light", "Dark"), mode) { prefs.edit().putInt("mode", it).apply(); applyTheme(); renderSettings() },
+                row("Color", if (prefs.getInt("accent", 1) == 0) "Matching your wallpaper" else "Pick an accent", null, null),
+                swatches(),
+                toggle("Tint animations", "Use your color in the rings", "tintfx", false) { applyTheme() })
+              val saved = lastName
+              section("Flow mode",
+                toggle("Reconnect automatically", "Keep redialing the last phone if the link drops", "auto", true),
+                toggle("Trust phones I've connected to", "Skip the accept tap for them", "trust", true),
+                toggle("Hold phones together to connect", "Use NFC to link instantly", "nfctap", true) { applyFlowToken() },
+                toggle("Keep screen on", "While Flow mode is open", "keepon", true) { applyKeepOn() },
+                row("Saved phone", if (saved != null) pretty(saved) else "None yet",
+                  if (saved == null) null else role(TextView(this).apply {
+                    text = "Forget"; textSize = 15f; setPadding(dp(14), dp(10), dp(14), dp(10))
+                    setOnClickListener { lastName = null; prefs.edit().remove("last").apply(); say("Forgot the saved phone"); renderSettings() }
+                  }, "action"), null))
+              section("Feedback",
+                toggle("Haptics", "Vibrate on connect, send and receive", "haptic", true),
+                toggle("Received notification", "Show a notification when a file arrives", "notify", true))
+              section("Help",
+                row("Check permissions", "Bluetooth, NFC, location and battery", null) {
+                  askPermissions(); if (intent.action != Intent.ACTION_MAIN) setup()
+                },
+                row("Open Downloads", "Where received files are saved", null) {
+                  try { startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) } catch (e: Exception) { say("No app can open Downloads") }
+                },
+                row("App info", "Permissions and battery in Android settings", null) {
+                  try {
+                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                  } catch (e: Exception) {}
+                })
+              section("About", row("TapShare", "Build vBUILDNUM \u00B7 Material 3 Expressive", null, null))
+            }
+
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              TokenService.token = null
+              lastName = prefs.getString("last", null)
+              pal = computePal()
+              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(24)) }
+              val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+              head.addView(role(TextView(this).apply { text = "TapShare"; textSize = 36f }, "title"), LinearLayout.LayoutParams(0, -2, 1f))
+              head.addView(icon("\u2699\uFE0E") { openSettings() }, LinearLayout.LayoutParams(dp(52), dp(52)))
+              box.addView(head)
+              status = role(TextView(this).apply { textSize = 16f; setPadding(0, dp(4), 0, dp(4)) }, "status")
+              box.addView(status)
+              devices = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+              box.addView(devices)
+              flow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+              val intro = role(LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(14), dp(18), dp(14)) }, "panel")
+              intro.addView(role(TextView(this).apply {
+                text = "Connect to a phone once, then keep sharing. Open Flow mode on both phones, then hold them together to connect instantly, or tap the other phone below and accept on it. After that, swipe up on the box to send as often as you like. The link stays alive and reconnects by itself."
+                textSize = 14f
+              }, "desc"))
+              flow.addView(intro, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(12) })
+              peers = LinearLayout(this)
+              flow.addView(HorizontalScrollView(this).apply { addView(peers); isHorizontalScrollBarEnabled = false })
+              flow.addView(button("Reconnect", "tonal") {
+                val name = lastName
+                startWireless(); redial = name
+              })
+              box.addView(flow, 1)
+              card = role(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                setPadding(dp(16), dp(16), dp(16), dp(16)); elevation = dp(8).toFloat()
+              }, "card")
+              picture = ImageView(this).apply { adjustViewBounds = true; maxHeight = dp(280) }
+              label = role(TextView(this).apply { textSize = 18f; gravity = Gravity.CENTER; setTextIsSelectable(true) }, "label")
+              card.addView(picture); card.addView(label)
+              val tap = View.OnClickListener {
+                open?.let { try { startActivity(it) } catch (e: Exception) { say("No app can open this") } }
+              }
+              card.setOnClickListener(tap); picture.setOnClickListener(tap); label.setOnClickListener(tap)
+              var startY = 0f
+              val swipe = View.OnTouchListener { v, ev ->
+                if (!wireless) return@OnTouchListener false
+                if (ev.action == MotionEvent.ACTION_DOWN) { startY = ev.rawY; v.parent.requestDisallowInterceptTouchEvent(true) }
+                if (ev.action == MotionEvent.ACTION_UP) { if (startY - ev.rawY > dp(50)) swipeSend() else v.performClick() }
+                true
+              }
+              card.setOnTouchListener(swipe); picture.setOnTouchListener(swipe); label.setOnTouchListener(swipe)
+              box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24); bottomMargin = dp(24) })
+              input = role(EditText(this).apply {
+                hint = "Add a message"
+                filters = arrayOf(InputFilter.LengthFilter(5000)); maxLines = 4
+                setOnFocusChangeListener { v, _ -> restyle(v) }
+              }, "input")
+              box.addView(input)
+              val confirm = button("Confirm", "filled") {
+                (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                  .hideSoftInputFromWindow(input.windowToken, 0)
+                input.clearFocus()
+                arm()
+              }
+              confirm.visibility = View.GONE
+              box.addView(confirm)
+              input.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {
+                  confirm.visibility = if (t.isNullOrBlank()) View.GONE else View.VISIBLE
+                }
+                override fun afterTextChanged(t: android.text.Editable?) {}
+              })
+              box.addView(button("Choose photo or file", "tonal") {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 1)
+              })
+              box.addView(button("Clear", "text") { clear() })
+              root = role(FrameLayout(this), "root")
+              rings = Rings(this); root.addView(rings)
+              box.clipChildren = false; box.clipToPadding = false
+              card.cameraDistance = dp(8000).toFloat()
+              root.addView(ScrollView(this).apply { addView(box) }, FrameLayout.LayoutParams(-1, -1).apply { bottomMargin = dp(76) })
+              val bar = role(LinearLayout(this).apply { setPadding(dp(8), 0, dp(8), dp(10)) }, "bar")
+              tapTab = button("Tap to share", "tab0") { setTab(false) }
+              airTab = button("Flow mode", "tab1") { setTab(true) }
+              for (b2 in listOf(tapTab, airTab)) bar.addView(b2, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(4), dp(8), dp(4), 0) })
+              root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+              root.addView(role(TextView(this).apply { text = "vBUILDNUM"; textSize = 12f; setPadding(dp(14), 0, 0, dp(78)) }, "ver"),
+                FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
+              settings = role(FrameLayout(this).apply { visibility = View.GONE; isClickable = true }, "settings")
+              val sBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(32)) }
+              val sHead = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+              sHead.addView(icon("\u2190") { closeSettings() }, LinearLayout.LayoutParams(dp(52), dp(52)))
+              sHead.addView(role(TextView(this).apply { text = "Settings"; textSize = 28f; setPadding(dp(16), 0, 0, 0) }, "title"))
+              sBox.addView(sHead)
+              settingsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+              sBox.addView(settingsList)
+              settings.addView(ScrollView(this).apply { addView(sBox) }, FrameLayout.LayoutParams(-1, -1))
+              root.addView(settings, FrameLayout.LayoutParams(-1, -1))
+              setContentView(root)
+              askPermissions()
+              applyTheme()
+              clear()
+              shared(intent, true)
+            }
+
+            override fun onNewIntent(i: Intent) { super.onNewIntent(i); shared(i, false) }
+            override fun onResume() {
+              super.onResume(); resumed = true
+              TokenService.onTapped = { runOnUiThread { if (sending || wireless) ripple() } }
+              reader()
+              if (wireless) lastSeen = SystemClock.uptimeMillis()
+            }
+            override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+              reader()
+              if (wireless && peer == null && !connecting()) startWireless()
+              if (intent.action == Intent.ACTION_MAIN) setup()
+            }
+
+            // Back minimises instead of closing while Flow mode is open, so the link survives.
+            @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+            override fun onBackPressed() { if (settingsOpen) closeSettings() else if (wireless) moveTaskToBack(true) else super.onBackPressed() }
+
+            override fun onDestroy() {
+              super.onDestroy()
+              handler.removeCallbacksAndMessages(null)
+              if (isFinishing) {
+                nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
+                stopService(Intent(this, FlowService::class.java))
+              }
+            }
+
+            @android.annotation.SuppressLint("BatteryLife", "MissingPermission")
+            private fun setup() {
+              try {
+                val power = getSystemService(POWER_SERVICE) as PowerManager
+                val bluetooth = (getSystemService(BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager).adapter
+                val location = getSystemService(LOCATION_SERVICE) as android.location.LocationManager
+                val next = when {
+                  !power.isIgnoringBatteryOptimizations(packageName) ->
+                    Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                  bluetooth?.isEnabled == false -> Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                  nfc?.isEnabled == false -> Intent(android.provider.Settings.ACTION_NFC_SETTINGS)
+                  Build.VERSION.SDK_INT >= 28 && !location.isLocationEnabled -> Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                  else -> return
+                }
+                startActivityForResult(next, 3)
+              } catch (e: Exception) { say("Check Bluetooth, NFC and Location in Settings") }
+            }
+
+            private fun notifyReceived() {
+              val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+              manager.createNotificationChannel(android.app.NotificationChannel("received", "Received files",
+                android.app.NotificationManager.IMPORTANCE_DEFAULT))
+              val view = android.app.PendingIntent.getActivity(this, 0,
+                Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS), android.app.PendingIntent.FLAG_IMMUTABLE)
+              manager.notify(1, android.app.Notification.Builder(this, "received").setSmallIcon(R.drawable.icon)
+                .setContentTitle("File received").setContentText("Tap to open Downloads")
+                .setContentIntent(view).setAutoCancel(true).build())
+            }
+            override fun onPause() { super.onPause(); resumed = false; TokenService.onTapped = null; nfc?.disableReaderMode(this)}
+            override fun onStop() { super.onStop(); if (!busy && !sending && !wireless) { nearby.stopDiscovery(); scanning = false; found.clear() } }
+
+            private fun reader() {
+              if (!resumed) return
+              if (TokenService.token != null) nfc?.disableReaderMode(this)
+            }
+
+            private fun say(s: String) = runOnUiThread { status.text = s }
+
+            private fun problem(e: Exception) {
+              val m = e.message ?: ""
+              if (m.contains("8001") || m.contains("8002")) return
+              say("Error: $m")
+            }
+
+            private fun disarm() {
+              nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
+              nearby.stopDiscovery(); scanning = false; found.clear(); wanted = null
+              attempt++; TokenService.token = null; sending = false; busy = false; incoming = null; meta = null; reveal = null
+              reader()
+            }
+
+            private fun clear() {
+              if (wireless) { file = null; input.setText(""); show(null, "Choose something, then swipe up here"); return }
+              disarm(); rings.go(0); file = null; input.setText("")
+              show(null, "Hold phones together to receive")
+              say("Ready")
+            }
+
+            private fun show(image: Uri?, words: String) {
+              card.animate().cancel(); card.animate().setStartDelay(0)
+              card.translationY = 0f; card.scaleX = 1f; card.scaleY = 1f; card.alpha = 1f; card.rotationX = 0f
+              picture.setImageDrawable(null)
+              if (image != null) try {
+                picture.setImageBitmap(ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, image)) { d, i, _ ->
+                  val m = maxOf(i.size.width, i.size.height)
+                  if (m > 1080) d.setTargetSampleSize(m / 1080 + 1)
+                })
+              } catch (e: Exception) {}
+              label.text = words
+              open = null
+            }
+
+            private fun viewer(u: Uri) = Intent(Intent.ACTION_VIEW)
+              .setDataAndType(u, contentResolver.getType(u) ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+            private fun fileName(u: Uri): String {
+              try {
+                contentResolver.query(u, null, null, null, null)?.use {
+                  if (it.moveToFirst()) return it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+                }
+              } catch (e: Exception) {}
+              return "file"
+            }
+
+            private fun pick(u: Uri) {
+              if (wireless) { file = u; show(u, fileName(u) + "\nSwipe up to send"); open = viewer(u); return }
+              disarm(); file = u
+              show(u, fileName(u))
+              arm()
+              open = viewer(u)
+            }
+
+            @Suppress("DEPRECATION")
+            private fun shared(i: Intent, cold: Boolean) {
+              if (i.action == NfcAdapter.ACTION_NDEF_DISCOVERED) {
+                val t = i.data?.lastPathSegment ?: return
+                if (t.startsWith("F")) { flowTap(t.drop(1), cold); return }
+                setTab(false)
+                if (busy) return
+                clear(); show(null, "Receiving…")
+                busy = true; if (cold) openFromRipple() else ripple(); find(t)
+                val n = attempt
+                card.postDelayed({ if (n == attempt && busy && meta == null && incoming == null && reveal == null) retry() }, 12000)
+                return
+              }
+              if (i.action != Intent.ACTION_SEND) return
+              // Sharing from another app keeps an open Flow mode link instead of dropping it.
+              if (!(wireless && peer != null)) setTab(false)
+              val words = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.take(5000)
+              val u = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+              clear()
+              if (words != null) input.setText(words)
+              if (u != null) pick(u) else if (words != null) { show(null, "Message ready"); arm() }
+            }
+
+            // Hold-to-connect in Flow mode: the phone that reads the tap dials the tapped phone.
+            private fun flowTap(u: String, cold: Boolean) {
+              if (u == uid) return
+              setTab(true)
+              if (cold) openFromRipple() else ripple()
+              val have = peer?.let { air[it] }
+              if (have != null && have.endsWith("#$u")) { say("Already connected to ${pretty(have)}"); return }
+              val hit = air.entries.firstOrNull { it.value.endsWith("#$u") }?.key
+              if (hit != null) { dial(hit, true); return }
+              tapTarget = u
+              say("Looking for the phone you tapped…")
+              handler.postDelayed({
+                if (tapTarget == u) { tapTarget = null; say("Couldn't find that phone. Open Flow mode on both, then tap again") }
+              }, 20000)
+            }
+
+            override fun onActivityResult(r: Int, c: Int, d: Intent?) { if (r == 1) d?.data?.let { pick(it) } else if (r == 3 && c == RESULT_OK) setup() }
+
+            private fun arm() {
+              if (wireless) { show(null, input.text.toString() + "\nSwipe up to send"); return }
+              disarm(); sending = true
+              val t = java.util.UUID.randomUUID().toString().take(8)
+              TokenService.token = t
+              nearby.stopDiscovery(); scanning = false
+              rings.go(1)
+              if (file == null) show(null, input.text.toString())
+              reader()
+              nearby.startAdvertising(t, id, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnSuccessListener { say("Tap phones to send") }
+                .addOnFailureListener { say("Error: ${it.message}") }
+            }
+
+            private fun retry(why: String = "timed out") {
+              if (wireless) {
+                // In Flow mode a failed transfer must not drop the link to the other phone.
+                connectingAt = 0L; sending = false; incoming = null; meta = null; reveal = null
+                rings.go(0); card.animate().scaleX(1f).scaleY(1f).setDuration(200).start()
+                say(if (peer != null) "Failed: $why. Try sending again" else "Didn't connect: $why. Retrying…")
+                if (peer == null) handler.postDelayed({ if (wireless && peer == null && !connecting()) startWireless() }, 3000)
+                return
+              }
+              if (sending) arm() else { disarm(); rings.go(0) }
+              say("Didn't connect: $why. Tap again")
+            }
+
+            private fun find(t: String) {
+              say("Step 1: searching for the other phone")
+              wanted = t
+              nearby.stopDiscovery(); scanning = false; found.clear()
+              card.postDelayed({ if (wanted == t) scan() }, 350)
+            }
+
+            private fun connect(e: String) {
+              wanted = null
+              nearby.stopDiscovery(); scanning = false
+              say("Step 2: found the other phone, asking to connect")
+              nearby.requestConnection("receiver", e, connection).addOnFailureListener { retry("request ${it.message}") }
+            }
+
+            private fun scan() {
+              if (scanning) return
+              scanning = true
+              nearby.startDiscovery(id, object : EndpointDiscoveryCallback() {
+                override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
+                  found[info.endpointName] = e
+                  if (info.endpointName == wanted) connect(e)
+                }
+                override fun onEndpointLost(e: String) { found.values.remove(e) }
+              }, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnFailureListener { scanning = false; if (wanted != null) retry("search ${it.message}") }
+            }
+
+            private var wave: android.animation.ValueAnimator? = null
+            private var lastRipple = 0L
+
+            private fun ripple() {
+              if (wave?.isRunning == true || SystemClock.uptimeMillis() - lastRipple < 6000) return
+              lastRipple = SystemClock.uptimeMillis()
+              buzz()
+              if (Build.VERSION.SDK_INT < 33 || root.width == 0) return
+              val shader = RuntimeShader("""
+                uniform shader img; uniform float2 res; uniform float t; uniform float amp;
+                half4 main(float2 p) {
+                  float2 delta = p - float2(res.x * 0.5, 0.0);
+                  float d = length(delta);
+                  float big = max(res.x, res.y);
+                  float x = d - t * big * 1.34;
+                  float wd = big * 0.12;
+                  float env = exp(-(x * x) / (2.0 * wd * wd)) * (1.0 - 0.6 * t);
+                  float2 dir = delta / max(d, 0.001);
+                  half4 c = img.eval(p - dir * env * amp);
+                  c.rgb += half3(0.16, 0.14, 0.24) * env * c.a;
+                  return c;
+                }""")
+              shader.setFloatUniform("res", root.width.toFloat(), root.height.toFloat())
+              shader.setFloatUniform("amp", 70f * resources.displayMetrics.density)
+              val page = root.getChildAt(1)
+              page.scaleX = 0.94f; page.scaleY = 0.94f
+              page.animate().scaleX(1f).scaleY(1f).setDuration(800)
+                .setInterpolator(android.view.animation.OvershootInterpolator(3.5f)).start()
+              wave = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1200
+                interpolator = android.view.animation.DecelerateInterpolator(1.2f)
+                addUpdateListener {
+                  shader.setFloatUniform("t", it.animatedValue as Float)
+                  root.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"))
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                  override fun onAnimationEnd(a: android.animation.Animator) { root.setRenderEffect(null) }
+                })
+                start()
+              }
+            }
+
+            private fun openFromRipple() {
+              root.alpha = 0f
+              root.postDelayed({
+                root.alpha = 1f
+                ViewAnimationUtils.createCircularReveal(root, root.width / 2, 0, 0f,
+                  Math.hypot(root.width.toDouble(), root.height.toDouble()).toFloat()).setDuration(700).start()
+                ripple()
+              }, 60)
+            }
+
+            private fun transmit(e: String) {
+              say("Sending…")
+              rings.go(2)
+              val words = input.text.toString()
+              val chosen = file
+              if (chosen == null) show(null, words) else label.text = listOf(fileName(chosen), words).filter { it.isNotBlank() }.joinToString("\n")
+              card.animate().scaleX(1.05f).scaleY(1.05f).setDuration(250).start()
+              val u = file
+              try {
+                val m = JSONObject().put("text", input.text.toString()).put("hasFile", u != null)
+                if (u != null) m.put("name", fileName(u)).put("mime", contentResolver.getType(u) ?: "application/octet-stream")
+                nearby.sendPayload(e, Payload.fromBytes(m.toString().toByteArray()))
+                if (u != null) nearby.sendPayload(e, Payload.fromFile(contentResolver.openFileDescriptor(u, "r")!!))
+              } catch (x: Exception) { retry("couldn't read the file") }
+            }
+
+            private fun swipeSend() {
+              val e = peer ?: return say("Connect to a phone first")
+              if (sending) return
+              if (file == null && input.text.isBlank()) return say("Choose a file or type a message first")
+              sending = true
+              transmit(e)
+            }
+
+            private fun setTab(w: Boolean) {
+              if (w == wireless) return
+              disarm(); wireless = w; peer = null; connectingAt = 0L; devices.removeAllViews(); rings.go(0)
+              restyle(tapTab); restyle(airTab)
+              flow.visibility = if (w) View.VISIBLE else View.GONE
+              handler.removeCallbacks(watchdog)
+              val svc = Intent(this, FlowService::class.java)
+              if (w) {
+                applyKeepOn()
+                lastSeen = SystemClock.uptimeMillis(); tick = 0
+                applyFlowToken()
+                try { startForegroundService(svc) } catch (e: Exception) {}
+                handler.postDelayed(watchdog, 5000)
+              } else {
+                applyKeepOn()
+                stopService(svc)
+              }
+              clear()
+              if (w) startWireless() else say("Ready")
+              val hit = if (w) airTab else tapTab
+              hit.scaleX = 0.85f; hit.scaleY = 0.85f
+              hit.animate().scaleX(1f).scaleY(1f).setDuration(400)
+                .setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+              val page = root.getChildAt(1)
+              page.translationX = (if (w) 1f else -1f) * root.width; page.alpha = 0f
+              page.animate().translationX(0f).alpha(1f).setDuration(380)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+            }
+
+            // Flow mode: both phones advertise and discover at once, so either one can start the link.
+            private fun startWireless() {
+              nearby.stopAdvertising(); nearby.stopDiscovery(); nearby.stopAllEndpoints()
+              peer = null; sending = false; incoming = null; meta = null; reveal = null; redial = null; connectingAt = 0L
+              devices.removeAllViews(); air.clear(); names.clear(); showPeers(); rings.go(0)
+              say(if (lastName != null) "Looking for ${pretty(lastName)}… or hold the phones together" else "Hold the phones together to connect, or open Flow mode on both and tap a phone")
+              broadcast()
+            }
+
+            private fun broadcast() {
+              nearby.stopAdvertising(); nearby.stopDiscovery()
+              nearby.startAdvertising(me, channel, connection, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+                .addOnFailureListener { problem(it) }
+              nearby.startDiscovery(channel, airFound, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+                .addOnFailureListener { problem(it) }
+            }
+
+            private val airFound = object : EndpointDiscoveryCallback() {
+              override fun onEndpointFound(e: String, info: DiscoveredEndpointInfo) {
+                if (!wireless) return
+                val n = info.endpointName
+                air.entries.removeAll { it.value == n && it.key != e }
+                air[e] = n; showPeers()
+                val want = tapTarget
+                if (want != null && n.endsWith("#$want")) { tapTarget = null; dial(e, true); return }
+                // Only the phone with the larger id redials instantly. The other one waits for the watchdog, so both don't dial at once.
+                if (peer == null && !connecting() && (n == redial || (auto && n == lastName && me > n))) dial(e, false)
+              }
+              override fun onEndpointLost(e: String) { if (e != peer) { air.remove(e); showPeers() } }
+            }
+
+            // Runs every 5 seconds in Flow mode: keeps the link warm, detects dead links, and redials the last phone.
+            private val watchdog = object : Runnable {
+              override fun run() {
+                if (!wireless) return
+                val now = SystemClock.uptimeMillis()
+                val p = peer
+                if (p != null) {
+                  nearby.sendPayload(p, Payload.fromBytes("ping".toByteArray()))
+                  if (now - lastSeen > 40000) {
+                    val n = pretty(lastName)
+                    startWireless(); say("Link to $n was lost. Reconnecting…")
+                  }
+                } else if (!connecting() && devices.childCount == 0) {
+                  tick++
+                  val n = lastName
+                  val e = air.entries.firstOrNull { it.value == n }?.key
+                  if (auto && n != null && e != null && (me > n || tick % 2 == 0)) dial(e, false)
+                  else if (tick % 6 == 0) { air.clear(); showPeers(); broadcast() }
+                }
+                handler.postDelayed(this, 5000)
+              }
+            }
+
+            private fun dial(e: String, force: Boolean) {
+              if (e == peer || sending) return
+              if (!force && connecting()) return
+              if (force) { peer?.let { nearby.disconnectFromEndpoint(it) }; peer = null; showPeers() }
+              redial = null
+              connectingAt = SystemClock.uptimeMillis()
+              say("Connecting to ${pretty(air[e])}…")
+              nearby.requestConnection(me, e, connection).addOnFailureListener {
+                connectingAt = 0L
+                if (it.message?.contains("8003") != true) say("Couldn't connect: ${it.message}. Press Reconnect")
+              }
+            }
+
+            private fun showPeers() {
+              peers.removeAllViews()
+              for ((e, name) in air) {
+                val item = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                  setOnClickListener { dial(e, true) }
+                }
+                val chosen = e == peer
+                item.addView(TextView(this).apply {
+                  text = "📱"; textSize = 28f; gravity = Gravity.CENTER
+                  background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL; setColor(if (chosen) pal.priC else pal.schh)
+                    if (chosen) setStroke(dp(3), pal.pri)
+                  }
+                }, LinearLayout.LayoutParams(dp(68), dp(68)))
+                item.addView(role(TextView(this).apply {
+                  text = if (chosen) "${pretty(name)} ✓" else pretty(name); textSize = 12f; gravity = Gravity.CENTER
+                }, "label"))
+                peers.addView(item, LinearLayout.LayoutParams(dp(96), -2))
+              }
+            }
+
+            private val connection = object : ConnectionLifecycleCallback() {
+              override fun onConnectionInitiated(e: String, i: ConnectionInfo) {
+                names[e] = i.endpointName
+                // A phone we already trust, or one that was just tapped against this phone, connects without another accept tap.
+                val tapped = TokenService.tappedAt != 0L && SystemClock.uptimeMillis() - TokenService.tappedAt < 15000
+                if (wireless && i.isIncomingConnection && (i.endpointName != lastName || !trust) && !tapped) {
+                  devices.removeAllViews()
+                  devices.addView(button("Accept ${pretty(i.endpointName)} (code ${i.authenticationDigits})", "filled") {
+                    devices.removeAllViews()
+                    connectingAt = SystemClock.uptimeMillis()
+                    nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept ${it.message}") }
+                  })
+                  devices.addView(button("Decline", "tonal") { devices.removeAllViews(); nearby.rejectConnection(e); startWireless() })
+                  return
+                }
+                connectingAt = SystemClock.uptimeMillis()
+                say(if (wireless) "Connecting to ${pretty(i.endpointName)}…" else "Step 3: accepting connection")
+                nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept ${it.message}") }
+              }
+              override fun onConnectionResult(e: String, r: ConnectionResolution) {
+                connectingAt = 0L
+                if (!r.status.isSuccess) {
+                  if (wireless && r.status.statusCode == ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED) {
+                    // The other phone said no: stop redialing it.
+                    if (names[e] != null && names[e] == lastName) { lastName = null; prefs.edit().remove("last").apply() }
+                    say("${pretty(names[e])} declined the connection")
+                    return
+                  }
+                  return retry("result ${r.status.statusCode} ${r.status.statusMessage}")
+                }
+                if (wireless) {
+                  peer?.let { if (it != e) nearby.disconnectFromEndpoint(it) }
+                  peer = e; lastSeen = SystemClock.uptimeMillis(); tick = 0
+                  names[e]?.let { lastName = it; prefs.edit().putString("last", it).apply() }
+                  devices.removeAllViews(); showPeers()
+                  return say("Connected to ${pretty(lastName)}. Swipe up on the box to send")
+                }
+                if (!sending) return say("Receiving…")
+                transmit(e)
+              }
+              override fun onDisconnected(e: String) {
+                if (wireless) {
+                  if (e == peer) { val n = pretty(lastName); startWireless(); say("Disconnected. Reconnecting to $n…") }
+                  return
+                }
+                val last = status.text.toString(); if (sending) rings.go(0); disarm(); say(last)
+              }
+            }
+
+            private val payloads = object : PayloadCallback() {
+              override fun onPayloadReceived(e: String, p: Payload) {
+                lastSeen = SystemClock.uptimeMillis()
+                try {
+                  if (p.type == Payload.Type.FILE) incoming = p
+                  if (p.type != Payload.Type.BYTES) return
+                  val s = String(p.asBytes()!!)
+                  if (s == "ping") return
+                  if (sending) {
+                    if (s != "ok") return
+                    if (!wireless) TokenService.token = null
+                    nearby.sendPayload(e, Payload.fromBytes("go".toByteArray()))
+                    card.postDelayed({ warpOut(e) }, 80)
+                  } else if (s == "go") {
+                    reveal?.invoke(); reveal = null
+                  } else {
+                    meta = JSONObject(s)
+                    if (!meta!!.getBoolean("hasFile")) arrive(e, null)
+                  }
+                } catch (x: Exception) { say("Receive error: ${x.message}") }
+              }
+              override fun onPayloadTransferUpdate(e: String, u: PayloadTransferUpdate) {
+                lastSeen = SystemClock.uptimeMillis()
+                if (u.status == PayloadTransferUpdate.Status.FAILURE) return retry("transfer failed")
+                if (u.status != PayloadTransferUpdate.Status.SUCCESS || sending) return
+                val p = incoming ?: return
+                val m = meta ?: return
+                if (p.id != u.payloadId) return
+                incoming = null
+                try {
+                  val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, m.getString("name"))
+                    put(MediaStore.Downloads.MIME_TYPE, m.getString("mime"))
+                  }
+                  val out = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+                  contentResolver.openInputStream(p.asFile()!!.asUri()!!)!!.use { i ->
+                    contentResolver.openOutputStream(out)!!.use { o -> i.copyTo(o) }
+                  }
+                  arrive(e, out)
+                } catch (x: Exception) { say("Couldn't save: ${x.message}") }
+              }
+            }
+
+            private fun arrive(e: String, saved: Uri?) {
+              val m = meta ?: return
+              meta = null
+              nearby.sendPayload(e, Payload.fromBytes("ok".toByteArray()))
+              val image = if (saved != null && m.getString("mime").startsWith("image/")) saved else null
+              var words = m.getString("text")
+              if (saved != null && image == null) words = m.getString("name") + "\n" + words
+              val text = words.trim()
+              reveal = { warpIn(image, text, saved != null) }
+            }
+
+            private fun warpOut(e: String) {
+              say("Sent!")
+              rings.go(3)
+              buzz()
+              card.animate().translationY(-(card.bottom + card.height).toFloat()).scaleX(0.12f).scaleY(2.4f).rotationX(50f)
+                .setDuration(2000).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                .withEndAction {
+                  rings.go(0)
+                  val sent = file
+                  file = null; input.setText("")
+                  if (sent == null) show(null, "Sent ✓") else {
+                    show(sent, fileName(sent) + "\nSent ✓ Tap to open"); open = viewer(sent)
+                  }
+                  card.alpha = 0f
+                  card.animate().alpha(1f).setStartDelay(300).setDuration(500)
+                    .withEndAction { card.animate().setStartDelay(0) }.start()
+                  if (wireless) sending = false else { nearby.disconnectFromEndpoint(e); disarm() }
+                }.start()
+            }
+
+            private fun warpIn(image: Uri?, words: String, saved: Boolean) {
+              show(image, words)
+              card.alpha = 0f
+              card.post {
+                rings.go(4)
+                card.translationY = -card.bottom.toFloat()
+                card.scaleX = 0.12f; card.scaleY = 2.4f; card.rotationX = 50f; card.alpha = 1f
+                buzz()
+                card.animate().translationY(0f).scaleX(1f).scaleY(1f).rotationX(0f)
+                  .setDuration(2000).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+                  .withEndAction {
+                    rings.go(0); if (!wireless) disarm()
+                    if (saved) { open = Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS); if (prefs.getBoolean("notify", true)) notifyReceived() }
+                    say(if (saved) "Saved to Downloads. Tap it to open the folder" else "Message received")
+                  }
+                  .start()
+              }
+            }
+          }
+          EOF
+
+      -
+        run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/patch.py -o patch.py && python3 patch.py
+      -
+        run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/lan_patch.py -o lan_patch.py && python3 lan_patch.py
+      -
+        name: Fix NFC reader and tap detection
+        run: |
+          python3 - <<'PY'
+          import re
+          import textwrap
+
+          p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+
+          match = re.search(r'(?m)^([ \t]*)private\s+fun\s+reader\s*\(\s*\)\s*\{', s)
+          if not match:
+              raise SystemExit("NFC PATCH FAILED: reader() function not found")
+
+          indent = match.group(1)
+          start = match.start()
+          depth = 0
+          end = None
+          for i in range(match.end() - 1, len(s)):
+              if s[i] == '{':
+                  depth += 1
+              elif s[i] == '}':
+                  depth -= 1
+                  if depth == 0:
+                      end = i + 1
+                      break
+          if end is None:
+              raise SystemExit("NFC PATCH FAILED: couldn't find function end")
+
+          new_function = '''
+          private fun reader() {
+              if (!resumed) return
+              val adapter = nfc ?: return
+
+              if (!adapter.isEnabled || TokenService.token != null) {
+                  adapter.disableReaderMode(this)
+                  return
+              }
+
+              try {
+                  adapter.enableReaderMode(
+                      this,
+                      { tag ->
+                          val iso = IsoDep.get(tag)
+                          if (iso != null) {
+                              try {
+                                  iso.connect()
+                                  iso.timeout = 3000
+                                  val command = byteArrayOf(
+                                      0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+                                      0xF0.toByte(), 0x54, 0x41, 0x50,
+                                      0x53, 0x48, 0x52, 0x00
+                                  )
+                                  val response = iso.transceive(command)
+
+                                  if (response.size > 2 &&
+                                      response[response.size - 2] == 0x90.toByte() &&
+                                      response[response.size - 1] == 0x00.toByte()) {
+                                      val received = String(response, 0, response.size - 2)
+                                      runOnUiThread {
+                                          if (received.startsWith("F")) {
+                                              flowTap(received.drop(1), false)
+                                          } else if (received.isNotBlank() && !busy) {
+                                              setTab(false)
+                                              clear()
+                                              show(null, "Receiving…")
+                                              busy = true
+                                              ripple()
+                                              find(received)
+                                              val n = attempt
+                                              card.postDelayed({
+                                                  if (n == attempt && busy && meta == null &&
+                                                      incoming == null && reveal == null) retry()
+                                              }, 12000)
+                                          }
+                                      }
+                                  }
+                              } catch (e: Exception) {
+                                  runOnUiThread {
+                                      say("Couldn't read the tap. Hold the phones together and try again")
+                                  }
+                              } finally {
+                                  try { iso.close() } catch (e: Exception) {}
+                              }
+                          }
+                      },
+                      NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+                      null
+                  )
+              } catch (e: Exception) {
+                  say("NFC reader unavailable: ${e.message}")
+              }
+          }
+          '''
+
+          replacement = textwrap.indent(textwrap.dedent(new_function).strip(), indent)
+          s = s[:start] + replacement + s[end:]
+          open(p, 'w', encoding='utf-8').write(s)
+          print("NFC reader patch applied successfully")
+          PY
+
+      -
+        name: Sending phone stops reading so the other phone always reads it
+        run: |
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+          old = "val adapter = nfc ?: return\n\n"
+          if s.count(old) != 1:
+              raise SystemExit('PATCH FAILED at: tap direction')
+          new = old + """
+          // Android 15+: while armed for tap-to-share, only listen. If this phone reads the other one, the tap just vibrates.
+          if (Build.VERSION.SDK_INT >= 35) try {
+              val armed = TokenService.token?.startsWith("F") == false
+              if (armed) NfcAdapter::class.java
+                  .getMethod("setDiscoveryTechnology", Activity::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                  .invoke(adapter, this, 0, Int.MIN_VALUE)
+              else NfcAdapter::class.java
+                  .getMethod("resetDiscoveryTechnology", Activity::class.java)
+                  .invoke(adapter, this)
+          } catch (e: Exception) {}
+          """
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new))
+          print('tap direction patch applied')
+          PY
+
+      -
+        name: Flow mode tap - phones take turns reading
+        run: |
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+
+          def rep(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit('PATCH FAILED at: ' + old)
+              s = s.replace(old, new)
+
+          # In Flow mode both phones wait to be read, so make them swap roles at random times
+          rep('private fun reader() {', """private var hopRead = false
+          private val hop: Runnable = object : Runnable {
+            override fun run() {
+              if (!resumed || TokenService.token?.startsWith("F") != true) return
+              if (SystemClock.uptimeMillis() - TokenService.tappedAt < 3000) { handler.postDelayed(this, 1000); return }
+              hopRead = !hopRead
+              reader()
+            }
+          }
+
+          private fun reader() {
+          handler.removeCallbacks(hop)
+          if (resumed && TokenService.token?.startsWith("F") == true) handler.postDelayed(hop, (250L..650L).random())
+          else hopRead = false""")
+          rep('val armed = TokenService.token?.startsWith("F") == false', 'val armed = TokenService.token != null && !hopRead')
+          rep('if (!adapter.isEnabled || TokenService.token != null) {', 'if (!adapter.isEnabled || (TokenService.token != null && !hopRead)) {')
+          rep('if (wireless) TokenService.token = if (prefs.getBoolean("nfctap", true)) "F" + uid else null',
+              'if (wireless) { TokenService.token = if (prefs.getBoolean("nfctap", true)) "F" + uid else null; reader() }')
+          open(p, 'w', encoding='utf-8').write(s)
+          print('flow tap patch applied')
+          PY
+
+      -
+        name: X button, connect loader, keep file on tab switch, hold to save, crash fixes
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          tok = 'app/src/main/java/com/tapdrop/TokenService.kt'
+          files = {main: open(main, encoding='utf-8').read(), tok: open(tok, encoding='utf-8').read()}
+
+          def rep(path, old, new):
+              s = files[path]
+              if s.count(old) != 1:
+                  print('WARN: skipped (found %d times): %s' % (s.count(old), old[:70]))
+                  return
+              files[path] = s.replace(old, new)
+
+          # ---------- Crash fixes ----------
+          # A short NFC SELECT (e.g. from a payment terminal or any reader) made apdu[5] throw and kill the app.
+          rep(tok, 'tagMode = apdu[5] == 0xD2.toByte()', 'tagMode = apdu.size > 5 && apdu[5] == 0xD2.toByte()')
+          rep(tok, 'override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray {',
+              """override fun processCommandApdu(apdu: ByteArray, extras: Bundle?): ByteArray =
+              try { handle(apdu) } catch (e: Throwable) { no }
+
+            private fun handle(apdu: ByteArray): ByteArray {""")
+
+          # The NFC reader swaps modes every half second in Flow mode, so one NFC hiccup must not take the app down.
+          rep(main, 'private fun reader() {', """private fun reader() { try { readerInner() } catch (e: Throwable) {} }
+
+          private fun readerInner() {""")
+          rep(main, 'nfc?.disableReaderMode(this)}', 'try { nfc?.disableReaderMode(this) } catch (e: Throwable) {} }')
+
+          # If it still crashes, save the error so it shows in Settings
+          rep(main, 'lastName = prefs.getString("last", null)', """lastName = prefs.getString("last", null)
+          val oldHandler = Thread.getDefaultUncaughtExceptionHandler()
+          Thread.setDefaultUncaughtExceptionHandler { t, ex ->
+            try { prefs.edit().putString("crash", android.util.Log.getStackTraceString(ex).take(1500)).commit() } catch (x: Throwable) {}
+            oldHandler?.uncaughtException(t, ex)
+          }""")
+          rep(main, 'section("About",', """prefs.getString("crash", null)?.let { c ->
+            section("Last crash", row(c.take(400), "Tap to clear", null) { prefs.edit().remove("crash").apply(); renderSettings() })
+          }
+          section("About",""")
+
+          # ---------- X button next to the file ----------
+          rep(main, 'private var incoming: Payload? = null', """private var incoming: Payload? = null
+          private lateinit var dropBtn: TextView""")
+          rep(main, 'card.addView(picture); card.addView(label)', """dropBtn = icon("✕") { dropFile() }
+              dropBtn.visibility = View.GONE
+              card.addView(dropBtn, LinearLayout.LayoutParams(dp(40), dp(40)).apply { gravity = Gravity.END })
+              card.addView(picture); card.addView(label)""")
+          rep(main, 'label.text = words\n', 'label.text = words; dropBtn.visibility = if (file != null) View.VISIBLE else View.GONE\n')
+
+          # ---------- Keep the file when switching tabs ----------
+          rep(main, 'disarm(); wireless = w;', 'val keepFile = file; val keepText = input.text.toString()\n              disarm(); wireless = w;')
+          rep(main, 'if (w) startWireless() else say("Ready")', """if (w) startWireless() else say("Ready")
+              if (keepText.isNotBlank()) input.setText(keepText)
+              if (keepFile != null) pick(keepFile)
+              else if (keepText.isNotBlank()) {
+                if (wireless) show(null, keepText + "\\nSwipe up to send") else { show(null, "Message ready"); arm() }
+              }""")
+
+          # ---------- Loader, long-press to save, helpers ----------
+          rep(main, 'say("Connecting to ${pretty(air[e])}…")', 'say("Connecting to ${pretty(air[e])}…"); dialing = e; showPeers()')
+          rep(main, 'if (it.message?.contains("8003") != true) say("Couldn\'t connect: ${it.message}. Press Reconnect")',
+              'if (it.message?.contains("8003") != true) say("Couldn\'t connect: ${it.message}. Press Reconnect")\n                dialing = null; showPeers()')
+          rep(main, 'if (!r.status.isSuccess) {', 'dialing = null\n                if (!r.status.isSuccess) {\n                  showPeers()')
+          rep(main, 'say("Looking for the phone you tapped…")', 'say("Looking for the phone you tapped…"); showPeers()')
+          rep(main, 'handler.postDelayed(this, 5000)', 'if (dialing != null) showPeers()\n                handler.postDelayed(this, 5000)')
+          rep(main, 'peers.addView(item, LinearLayout.LayoutParams(dp(96), -2))', """item.setOnLongClickListener { saveRequest(e); true }
+                if (savedSet().contains(name)) item.addView(role(TextView(this).apply { text = "★ saved"; textSize = 11f; gravity = Gravity.CENTER }, "muted"))
+                val d = if (connecting()) dialing else null
+                if (e == d || (tapTarget != null && name.endsWith("#$tapTarget")))
+                  item.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    isIndeterminate = true; indeterminateTintList = ColorStateList.valueOf(pal.pri)
+                  }, LinearLayout.LayoutParams(dp(64), dp(4)).apply { topMargin = dp(6) })
+                peers.addView(item, LinearLayout.LayoutParams(dp(96), -2))""")
+          rep(main, '(i.endpointName != lastName || !trust)', '((i.endpointName != lastName && !savedSet().contains(i.endpointName)) || !trust)')
+          rep(main, 'if (s == "ping") return', """if (s == "ping") return
+                  if (s == "save?") { askSave(e); return }
+                  if (s == "saved") { names[e]?.let { savePhone(it); showPeers(); say("Saved ${pretty(it)}") }; return }
+                  if (s == "nosave") { say("${pretty(names[e])} declined saving"); return }""")
+          rep(main, 'private fun showPeers() {', """private var dialing: String? = null
+            private fun savedSet(): Set<String> = prefs.getStringSet("savedphones", emptySet())!!.toSet()
+            private fun savePhone(n: String) { prefs.edit().putStringSet("savedphones", savedSet() + n).apply() }
+
+            private fun dropFile() {
+              file = null; open = null
+              if (input.text.isBlank()) clear() else arm()
+            }
+
+            private fun saveRequest(e: String) {
+              val n = names[e] ?: air[e] ?: return
+              if (e != peer) return say("Connect to ${pretty(n)} first, then hold to save")
+              if (savedSet().contains(n)) return say("${pretty(n)} is already saved")
+              buzz()
+              nearby.sendPayload(e, Payload.fromBytes("save?".toByteArray()))
+              say("Waiting for ${pretty(n)} to approve saving…")
+            }
+
+            // Shown on the phone being saved: hold the button for 2 seconds to approve.
+            private fun askSave(e: String) {
+              val n = names[e] ?: return
+              val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000; progressTintList = ColorStateList.valueOf(pal.pri)
+              }
+              val hold = button("Hold 2 seconds to let ${pretty(n)} save this phone", "filled") {}
+              val no = button("Decline", "tonal") {
+                devices.removeAllViews(); nearby.sendPayload(e, Payload.fromBytes("nosave".toByteArray()))
+              }
+              var anim: android.animation.ValueAnimator? = null
+              hold.setOnTouchListener { v, ev ->
+                when (ev.action) {
+                  MotionEvent.ACTION_DOWN -> {
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    anim = android.animation.ValueAnimator.ofInt(0, 1000).apply {
+                      duration = 2000
+                      addUpdateListener { bar.progress = it.animatedValue as Int }
+                      addListener(object : android.animation.AnimatorListenerAdapter() {
+                        var stopped = false
+                        override fun onAnimationCancel(a: android.animation.Animator) { stopped = true }
+                        override fun onAnimationEnd(a: android.animation.Animator) {
+                          if (stopped) return
+                          savePhone(n); buzz(); devices.removeAllViews(); showPeers()
+                          nearby.sendPayload(e, Payload.fromBytes("saved".toByteArray()))
+                          say("Saved ${pretty(n)}")
+                        }
+                      })
+                      start()
+                    }
+                  }
+                  MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { anim?.cancel(); bar.progress = 0 }
+                }
+                true
+              }
+              devices.addView(hold); devices.addView(bar, LinearLayout.LayoutParams(-1, dp(6))); devices.addView(no)
+              say("${pretty(n)} wants to save this phone")
+            }
+
+            private fun showPeers() {""")
+          rep(main, 'import android.widget.*', 'import android.widget.*\nimport android.content.res.ColorStateList')
+          for p, s in files.items():
+              open(p, 'w', encoding='utf-8').write(s)
+          print('patch done')
+          PY
+
+      -
+        name: Second pass fixes
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(main, encoding='utf-8').read()
+
+          def rep(old, new, many=False):
+              global s
+              n = s.count(old)
+              if n == 0 or (n > 1 and not many):
+                  print('WARN: skipped (found %d times): %s' % (n, old[:70]))
+                  return
+              s = s.replace(old, new)
+
+          # Crash: never put NFC into the alternative-discovery mode (Nearby throws when it is set)
+          rep('val armed = TokenService.token != null && !hopRead', 'val armed = false')
+          rep('nfc?.disableReaderMode(this)', 'try { nfc?.disableReaderMode(this) } catch (_t: Throwable) {}', True)
+
+          # Saved phones skip the accept tap
+          rep('i.endpointName != lastName', '(i.endpointName != lastName && !savedSet().contains(i.endpointName))', True)
+
+          # X button shows whenever a file is attached
+          rep('private fun show(image: Uri?, words: String) {', """private fun show(image: Uri?, words: String) {
+            showInner(image, words)
+            dropBtn.visibility = if (file != null) View.VISIBLE else View.GONE
+          }
+
+          private fun showInner(image: Uri?, words: String) {""")
+
+          # Keep file and message when switching tabs
+          rep('private fun setTab(w: Boolean) {', """private fun setTab(w: Boolean) {
+            if (w == wireless) return
+            val kf = file; val kt = input.text.toString()
+            setTabInner(w)
+            if (kt.isNotBlank()) input.setText(kt)
+            if (kf != null) pick(kf)
+            else if (kt.isNotBlank()) {
+              if (wireless) show(null, kt + "\\nSwipe up to send") else { show(null, "Message ready"); arm() }
+            }
+          }
+
+          private fun setTabInner(w: Boolean) {""")
+
+          # Loading bar, saved star and long-press on each phone circle
+          rep('private fun showPeers() {', """private fun showPeers() { showPeersInner(); try { decorate() } catch (_t: Throwable) {} }
+
+          private fun decorate() {
+            val d = if (connecting()) dialing else null
+            val dn = d?.let { pretty(air[it]) }
+            val tn = tapTarget?.let { t -> air.values.firstOrNull { it.endsWith("#$t") }?.let { pretty(it) } }
+            val keep = savedSet().map { pretty(it) }
+            for (i in 0 until peers.childCount) {
+              val item = peers.getChildAt(i) as? LinearLayout ?: continue
+              val lab = item.getChildAt(1) as? TextView ?: continue
+              val txt = lab.text.toString().removeSuffix(" ✓")
+              val ep = air.entries.firstOrNull { pretty(it.value) == txt }?.key ?: continue
+              item.setOnLongClickListener { saveRequest(ep); true }
+              if (item.childCount > 2) continue
+              if (keep.contains(txt)) item.addView(role(TextView(this).apply { text = "★ saved"; textSize = 11f; gravity = Gravity.CENTER }, "muted"))
+              if (txt == dn || txt == tn) item.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                isIndeterminate = true; indeterminateTintList = ColorStateList.valueOf(pal.pri)
+              }, LinearLayout.LayoutParams(dp(64), dp(4)).apply { topMargin = dp(6) })
+            }
+          }
+
+          private fun showPeersInner() {""")
+
+          open(main, 'w', encoding='utf-8').write(s)
+          print('second pass done')
+          PY
+
+      -
+        name: Third pass fixes
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(main, encoding='utf-8').read()
+
+          def rep(old, new, many=False):
+              global s
+              n = s.count(old)
+              if n == 0 or (n > 1 and not many):
+                  print('WARN: skipped (found %d times): %s' % (n, old[:70]))
+                  return
+              s = s.replace(old, new)
+
+          # Long-press opens a menu instead of sending the save request straight away
+          rep('item.setOnLongClickListener { saveRequest(ep); true }', 'item.setOnLongClickListener { phoneMenu(ep, item); true }')
+          rep('private fun showPeersInner() {', """private fun phoneMenu(e: String, anchor: View) {
+            val n = names[e] ?: air[e] ?: return
+            val isSaved = savedSet().contains(n)
+            val m = android.widget.PopupMenu(this, anchor)
+            m.menu.add(0, 1, 0, "Connect")
+            m.menu.add(0, 2, 1, if (isSaved) "Forget this phone" else "Save this phone")
+            m.setOnMenuItemClickListener {
+              if (it.itemId == 1) dial(e, true)
+              else if (isSaved) {
+                prefs.edit().putStringSet("savedphones", savedSet() - n).apply()
+                say("Forgot " + pretty(n)); showPeers()
+              } else saveRequest(e)
+              true
+            }
+            m.show()
+          }
+
+          private fun showPeersInner() {""")
+
+          # Loading bar on BOTH phones (the phone being connected to now shows it too)
+          rep('val dn = d?.let { pretty(air[it]) }', 'val dn = d?.let { pretty(air[it] ?: names[it]) }')
+          rep('names[e] = i.endpointName', """names[e] = i.endpointName; dialing = e; connectingAt = SystemClock.uptimeMillis(); showPeers()
+                if (wireless && savedSet().contains(i.endpointName)) {
+                  nearby.acceptConnection(e, payloads).addOnFailureListener { retry("accept " + it.message) }
+                  return
+                }""")
+
+          # X button also for typed text; it clears whatever is attached
+          rep('if (input.text.isBlank()) clear() else arm()', 'clear()')
+          rep('dropBtn.visibility = if (file != null) View.VISIBLE else View.GONE',
+              'dropBtn.visibility = if (file != null || input.text.isNotBlank()) View.VISIBLE else View.GONE', True)
+          rep('setContentView(root)', """setContentView(root)
+              input.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {
+                  dropBtn.visibility = if (file != null || !t.isNullOrBlank()) View.VISIBLE else View.GONE
+                }
+                override fun afterTextChanged(t: android.text.Editable?) {}
+              })""")
+
+          # Tell people they can hold a phone to save it
+          rep('The link stays alive and reconnects by itself.', 'The link stays alive and reconnects by itself. Hold a phone below to save it, so it connects without asking next time.')
+
+          open(main, 'w', encoding='utf-8').write(s)
+          print('third pass done')
+          PY
+
+      -
+        name: Fourth pass - faster Tap to share
+        run: |
+          python3 - <<'PY'
+          main = 'app/src/main/java/com/tapdrop/MainActivity.kt'
+          s = open(main, encoding='utf-8').read()
+          n = s.count('Strategy.P2P_POINT_TO_POINT')
+          if n == 0:
+              print('WARN: skipped (strategy not found)')
+          else:
+              s = s.replace('Strategy.P2P_POINT_TO_POINT', 'Strategy.P2P_CLUSTER')
+              open(main, 'w', encoding='utf-8').write(s)
+              print('switched %d places to the fast mode' % n)
+          PY
+
+      -
+        run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/open_patch.py -o open_patch.py && python3 open_patch.py
+      -
+        run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/contact_patch.py -o contact_patch.py && python3 contact_patch.py
+      -
+        run: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/anim_patch.py -o anim_patch.py && python3 anim_patch.py
+      -
+        run: sed -i "s/vBUILDNUM/v$GITHUB_RUN_NUMBER/" app/src/main/java/com/tapdrop/MainActivity.kt
+      -
+        run: gradle assembleDebug
+      -
+        name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk TapShare.apk
+          gh release create v${{ github.run_number }} TapShare.apk --repo "$GITHUB_REPOSITORY" --title "TapShare ${{ github.run_number }}" --notes "Install on both phones"
