@@ -505,5 +505,5 @@ root.post {
   root.findViewWithTag<View>("fab")?.let { it.scaleX = 0f; it.scaleY = 0f; it.animate().scaleX(1f).scaleY(1f).setStartDelay(550).setDuration(500).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start() }
 }''')
 
-open(p, 'w', encoding='utf-8').write(s)
+open(p, 'w', encoding='utf-8', errors='surrogatepass').write(s)
 print('animation patch applied')
