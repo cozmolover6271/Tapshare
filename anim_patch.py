@@ -1,6 +1,6 @@
 import os, re
 p = 'app/src/main/java/com/tapdrop/MainActivity.kt'
-s = open(p, encoding='utf-8').read()
+s = open(p, encoding='utf-8', errors='surrogatepass').read()
 DRY = bool(os.environ.get('DRYRUN'))
 
 def rep(old, new):
@@ -18,6 +18,30 @@ def rx(pattern, new, flags=re.S):
         if DRY:
             print('DRYRUN skipped:', pattern[:70]); return
         raise SystemExit('PATCH FAILED at: ' + pattern[:90])
+
+def replace_fn(name, new_code):
+    global s
+    m = re.search(rf'(?m)^([ \t]*)private\s+fun\s+{name}\s*\([^)]*\)\s*\{{', s)
+    if not m:
+        if DRY:
+            print('DRYRUN skipped fn:', name); return
+        raise SystemExit(f'PATCH FAILED at fn: {name}')
+    start = m.start()
+    depth = 0
+    end = None
+    for i in range(m.end() - 1, len(s)):
+        if s[i] == '{':
+            depth += 1
+        elif s[i] == '}':
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                if end < len(s) and s[end] == '\n':
+                    end += 1
+                break
+    if end is None:
+        raise SystemExit(f'PATCH FAILED finding end of fn: {name}')
+    s = s[:start] + new_code + s[end:]
 
 # ---------- Smoke, and a layer that paints the new background as the smoke passes ----------
 rep('class MainActivity : Activity() {', '''class Smoke(c: Context) : View(c) {
@@ -79,7 +103,6 @@ s = s.replace('root.getChildAt(1)', 'pageView')
 rep('root.addView(settings, FrameLayout.LayoutParams(-1, -1))', '''root.addView(settings, FrameLayout.LayoutParams(-1, -1))
 bgReveal = Reveal(this); smoke = Smoke(this)
 reveal2 = Reveal(this); smoke2 = Smoke(this)
-// bgReveal sits above plain bg; changing elements stay behind smoke; non-changing elements sit above smoke
 bgReveal.translationZ = dp(1).toFloat()
 smoke.translationZ = dp(12).toFloat()
 reveal2.translationZ = dp(1).toFloat()
@@ -131,7 +154,6 @@ private fun applySmokeZ(container: View) {
   walkZ(container)
 }
 
-// Every changing control updates only after the smoke front has passed over it
 private fun applyTheme() {
   val to = computePal()
   themeAnim?.end()
@@ -191,9 +213,38 @@ rep('setOnClickListener { prefs.edit().putInt("accent", a).apply(); applyTheme()
                     }.start()
                   }''')
 
-# ---------- Theme pills slide their colour across ----------
+# ---------- Sliding thumb for System / Light / Dark theme pills ----------
 rep('val last = opts.size - 1', '''val last = opts.size - 1
               val segs = ArrayList<TextView>()
+              val slider = FrameLayout(this)
+              val thumb = View(this).apply {
+                background = GradientDrawable().apply {
+                  setColor(pal.pri)
+                  cornerRadius = dp(22).toFloat()
+                }
+              }
+              slider.addView(thumb, FrameLayout.LayoutParams(0, dp(44)))
+              fun slideSeg(idx: Int, animate: Boolean) {
+                if (segs.isEmpty()) return
+                val target = segs[idx.coerceIn(0, segs.size - 1)]
+                val applyPos = {
+                  val tx = target.left.toFloat()
+                  val tw = target.width.toFloat()
+                  if (tw > 0f) {
+                    val lp = thumb.layoutParams as FrameLayout.LayoutParams
+                    lp.width = tw.toInt()
+                    thumb.layoutParams = lp
+                    if (animate) {
+                      thumb.animate().cancel()
+                      thumb.animate().translationX(tx).setDuration(320)
+                        .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)).start()
+                    } else {
+                      thumb.translationX = tx
+                    }
+                  }
+                }
+                if (target.width > 0) applyPos() else target.post { applyPos() }
+              }
               fun pill(sel: Int) {
                 for ((k, seg) in segs.withIndex()) {
                   val bg = seg.background as? GradientDrawable ?: continue
@@ -204,13 +255,97 @@ rep('val last = opts.size - 1', '''val last = opts.size - 1
                   }
                   seg.setTextColor(if (k == sel) pal.onPri else pal.onv)
                 }
+                slideSeg(sel, true)
                 segs[sel].animate().scaleX(1.08f).scaleY(1.08f).setDuration(120).withEndAction {
                   segs[sel].animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
                 }.start()
               }''')
 rep('setOnClickListener { pick(i) }', 'setOnClickListener { pill(i); pick(i) }')
 rep('g.addView(t, LinearLayout.LayoutParams(0, dp(44), 1f).apply { if (i > 0) leftMargin = dp(2) })',
-    'segs.add(t); g.addView(t, LinearLayout.LayoutParams(0, dp(44), 1f).apply { if (i > 0) leftMargin = dp(2) })')
+    '''segs.add(t)
+                g.addView(t, LinearLayout.LayoutParams(0, dp(44), 1f).apply { if (i > 0) leftMargin = dp(2) })
+                if (i == last) {
+                  val wrap = FrameLayout(this).apply { setPadding(0, dp(8), 0, dp(8)) }
+                  wrap.addView(slider, FrameLayout.LayoutParams(-1, dp(44)))
+                  g.setPadding(0, 0, 0, 0)
+                  wrap.addView(g, FrameLayout.LayoutParams(-1, dp(44)))
+                  wrap.post { slideSeg(sel, false) }
+                  return wrap
+                }''')
+
+# ---------- Sliding indicator across Color swatches ----------
+rep('private fun swatches(): HorizontalScrollView {', '''private var swatchRing: View? = null
+            private fun swatches(): HorizontalScrollView {''')
+rep('strip.addView(dot, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(12) })',
+    '''val slot = FrameLayout(this)
+                slot.addView(dot, FrameLayout.LayoutParams(dp(48), dp(48)))
+                if (a == cur) {
+                  val ring = View(this).apply {
+                    background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.TRANSPARENT)
+                      setStroke(dp(3), pal.on)
+                    }
+                    isClickable = false
+                  }
+                  swatchRing = ring
+                  slot.addView(ring, FrameLayout.LayoutParams(dp(48), dp(48)))
+                }
+                dot.setOnClickListener { v ->
+                  val r = swatchRing
+                  if (r != null && r.parent is ViewGroup) {
+                    val curSlot = r.parent as ViewGroup
+                    val nextSlot = v.parent as ViewGroup
+                    val dx = (nextSlot.left - curSlot.left).toFloat()
+                    (curSlot as? ViewGroup)?.removeView(r)
+                    nextSlot.addView(r, FrameLayout.LayoutParams(dp(48), dp(48)))
+                    r.translationX = -dx
+                    r.animate().translationX(0f).setDuration(340)
+                      .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)).start()
+                  }
+                  prefs.edit().putInt("accent", a).apply(); applyTheme()
+                  v.animate().scaleX(1.3f).scaleY(1.3f).setDuration(140).withEndAction {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+                  }.start()
+                }
+                strip.addView(slot, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(12) })''')
+
+# ---------- Sliding bottom tab indicator (Tap to share <-> Flow mode) ----------
+rep('for (b2 in listOf(tapTab, airTab)) bar.addView(b2, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(4), dp(8), dp(4), 0) })',
+    '''val tabTrack = FrameLayout(this)
+              val tabPill = View(this).apply {
+                background = GradientDrawable().apply {
+                  setColor(pal.secC)
+                  cornerRadius = dp(26).toFloat()
+                }
+              }
+              tabTrack.addView(tabPill, FrameLayout.LayoutParams(0, dp(52)))
+              val tabRow = LinearLayout(this)
+              for (b2 in listOf(tapTab, airTab)) {
+                b2.setBackgroundColor(Color.TRANSPARENT)
+                tabRow.addView(b2, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+              }
+              tabTrack.addView(tabRow, FrameLayout.LayoutParams(-1, dp(52)))
+              bar.addView(tabTrack, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) })
+              tabTrack.post {
+                val active = if (wireless) airTab else tapTab
+                val lp = tabPill.layoutParams as FrameLayout.LayoutParams
+                lp.width = active.width
+                tabPill.layoutParams = lp
+                tabPill.translationX = active.left.toFloat()
+              }''')
+rep('val hit = if (w) airTab else tapTab',
+    '''val hit = if (w) airTab else tapTab
+              val barParent = bar.getChildAt(0) as? FrameLayout
+              val pillView = barParent?.getChildAt(0)
+              if (pillView != null && hit.width > 0) {
+                val lp = pillView.layoutParams as FrameLayout.LayoutParams
+                lp.width = hit.width
+                pillView.layoutParams = lp
+                pillView.animate().cancel()
+                pillView.animate().translationX(hit.left.toFloat()).setDuration(360)
+                  .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)).start()
+              }''')
 
 # ---------- Plus menu: no clipping, and it animates closed ----------
 rep('root.addView(menu, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(168)) })',
@@ -232,29 +367,6 @@ rep('private fun say(s: String) = runOnUiThread { status.text = s }', '''private
                 }.start()
               }
             }''')
-rx(r'private fun openSettings\(\) \{\s*renderSettings\(\)', '''private fun staggerSettings() {
-  for (i in 0 until settingsList.childCount) {
-    val c = settingsList.getChildAt(i)
-    c.alpha = 0f; c.translationY = dp(36).toFloat()
-    c.animate().alpha(1f).translationY(0f).setStartDelay(60L * i + 540).setDuration(420)
-      .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
-  }
-}
-
-private fun entrance() {
-  val box = pageView.getChildAt(0) as LinearLayout
-  for (i in 0 until box.childCount) {
-    val c = box.getChildAt(i)
-    c.alpha = 0f; c.translationY = dp(30).toFloat()
-    c.animate().alpha(1f).translationY(0f).setStartDelay(70L * i).setDuration(450)
-      .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
-  }
-}
-
-private val popped = HashSet<String>()
-
-private fun openSettings() {
-  renderSettings(); staggerSettings()''')
 rep('setContentView(root)', 'setContentView(root)\nroot.post { entrance() }')
 rep('item.setOnLongClickListener { phoneMenu(ep, item); true }', '''item.setOnLongClickListener { phoneMenu(ep, item); true }
               if (popped.add(ep)) {
@@ -262,7 +374,6 @@ rep('item.setOnLongClickListener { phoneMenu(ep, item); true }', '''item.setOnLo
                 item.animate().scaleX(1f).scaleY(1f).setDuration(450).setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
               }''')
 rep('air.clear(); names.clear();', 'air.clear(); names.clear(); popped.clear();')
-
 
 # ---------- Ripples start tiny and grow (open button) ----------
 rep('float w = max(res.x, res.y) * 0.07;', 'float w = max(res.x, res.y) * (0.004 + 0.075 * t);')
@@ -325,7 +436,7 @@ private fun expandPicker() {
     elevation = dp(40).toFloat()
     translationZ = dp(40).toFloat()
     val tv = TextView(this@MainActivity).apply {
-      text = "\uD83D\uDCC4"
+      text = "\U0001F4C4"
       textSize = 26f
       gravity = Gravity.CENTER
     }
@@ -360,7 +471,6 @@ private fun expandPicker() {
     override fun getOutline(v: View, o: Outline) { o.setRoundRect(pl.toInt(), pt.toInt(), pr.toInt(), pb.toInt(), prad) }
   }
 
-  // Starts expanding right away while keeping the file icon visible for ~0.5s longer
   android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
     duration = 1020
     interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
@@ -390,13 +500,35 @@ private fun expandPicker() {
 
 private fun fileName(u: Uri): String {''')
 
-# ---------- Settings morphs out of the gear button (no ripple), keeping icon visible ~0.5s longer as it expands ----------
+# ---------- Settings morphs out of the gear button (brace-safe replacement) ----------
 rep(r'head.addView(icon("\u2699\uFE0E") { openSettings() }, LinearLayout.LayoutParams(dp(52), dp(52)))',
     r'''gear = icon("\u2699\uFE0E") { openSettings() }
               head.addView(gear, LinearLayout.LayoutParams(dp(52), dp(52)))''')
-rx(r'private fun openSettings\(\) \{.*?private fun closeSettings\(\) \{.*?\n\s*\}\n', '''private lateinit var gear: View
+
+replace_fn('openSettings', '')
+replace_fn('closeSettings', '''private lateinit var gear: View
 private var settingsIconBadge: TextView? = null
 private var sl = 0f; private var st = 0f; private var sr = 0f; private var sb = 0f; private var srad = 0f
+private val popped = HashSet<String>()
+
+private fun staggerSettings() {
+  for (i in 0 until settingsList.childCount) {
+    val c = settingsList.getChildAt(i)
+    c.alpha = 0f; c.translationY = dp(36).toFloat()
+    c.animate().alpha(1f).translationY(0f).setStartDelay(60L * i + 540).setDuration(420)
+      .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+  }
+}
+
+private fun entrance() {
+  val box = pageView.getChildAt(0) as LinearLayout
+  for (i in 0 until box.childCount) {
+    val c = box.getChildAt(i)
+    c.alpha = 0f; c.translationY = dp(30).toFloat()
+    c.animate().alpha(1f).translationY(0f).setStartDelay(70L * i).setDuration(450)
+      .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+  }
+}
 
 private fun openSettings() {
   renderSettings(); staggerSettings()
@@ -407,7 +539,6 @@ private fun openSettings() {
 
 private fun closeSettings() { settingsOpen = false; morphSettings(false) }
 
-// Expands immediately while keeping the gear icon visible inside for ~0.5s longer before settings rows fade in
 private fun morphSettings(opening: Boolean) {
   val g = IntArray(2); gear.getLocationInWindow(g)
   val b = IntArray(2); root.getLocationInWindow(b)
@@ -418,7 +549,7 @@ private fun morphSettings(opening: Boolean) {
   val z = if (opening) full else btn
   val content = (0 until settings.childCount).map { settings.getChildAt(it) }.firstOrNull { it is ScrollView }
   val badge = settingsIconBadge ?: TextView(this).apply {
-    text = "\U0001F4C4"
+    text = "\u2699\uFE0E"
     textSize = 26f
     gravity = Gravity.CENTER
     translationZ = dp(35).toFloat()
@@ -504,6 +635,9 @@ root.post {
   root.findViewWithTag<View>("bar")?.let { it.translationY = dp(90).toFloat(); it.animate().translationY(0f).setStartDelay(250).setDuration(520).setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start() }
   root.findViewWithTag<View>("fab")?.let { it.scaleX = 0f; it.scaleY = 0f; it.animate().scaleX(1f).scaleY(1f).setStartDelay(550).setDuration(500).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start() }
 }''')
+
+if s.count('{') != s.count('}'):
+    raise SystemExit(f"BRACE MISMATCH in {p}: {{={s.count('{')} vs }}={s.count('}')}")
 
 open(p, 'w', encoding='utf-8', errors='surrogatepass').write(s)
 print('animation patch applied')
