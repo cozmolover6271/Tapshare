@@ -79,11 +79,15 @@ s = s.replace('root.getChildAt(1)', 'pageView')
 rep('root.addView(settings, FrameLayout.LayoutParams(-1, -1))', '''root.addView(settings, FrameLayout.LayoutParams(-1, -1))
 bgReveal = Reveal(this); smoke = Smoke(this)
 reveal2 = Reveal(this); smoke2 = Smoke(this)
-// below every button and card, above the plain background
-root.addView(bgReveal, 0, FrameLayout.LayoutParams(-1, -1))
-root.addView(smoke, 1, FrameLayout.LayoutParams(-1, -1))
-settings.addView(reveal2, 0, FrameLayout.LayoutParams(-1, -1))
-settings.addView(smoke2, 1, FrameLayout.LayoutParams(-1, -1))''')
+// bgReveal sits above plain bg; changing elements stay behind smoke; non-changing elements sit above smoke
+bgReveal.translationZ = dp(1).toFloat()
+smoke.translationZ = dp(12).toFloat()
+reveal2.translationZ = dp(1).toFloat()
+smoke2.translationZ = dp(12).toFloat()
+root.addView(bgReveal, FrameLayout.LayoutParams(-1, -1))
+root.addView(smoke, FrameLayout.LayoutParams(-1, -1))
+settings.addView(reveal2, FrameLayout.LayoutParams(-1, -1))
+settings.addView(smoke2, FrameLayout.LayoutParams(-1, -1))''')
 
 # ---------- Theme change travels across the screen with the smoke ----------
 rx(r'private fun applyTheme\(\) \{\s*pal = computePal\(\)', '''private lateinit var pageView: ScrollView
@@ -100,40 +104,65 @@ private fun blend(a: Pal, b: Pal, t: Float): Pal {
     m(a.pri, b.pri), m(a.onPri, b.onPri), m(a.priC, b.priC), m(a.onPriC, b.onPriC), m(a.secC, b.secC), m(a.onSecC, b.onSecC), m(a.line, b.line))
 }
 
+private fun isChangingTag(t: Any?): Boolean =
+  t is String && t != "root" && t != "settings" && t != "status" && t != "desc" && t != "muted" && t != "ver"
+
 private fun themed(v: View, out: ArrayList<View>) {
   if (v is Smoke || v is Reveal) return
-  val t = v.tag
-  if (t is String && t != "root" && t != "settings") out.add(v)
+  if (isChangingTag(v.tag)) out.add(v)
   if (v is ViewGroup) for (i in 0 until v.childCount) themed(v.getChildAt(i), out)
 }
 
-// Every control changes colour at the moment the smoke front reaches it
+private fun applySmokeZ(container: View) {
+  val smokeZ = dp(12).toFloat()
+  val frontZ = dp(18).toFloat()
+  fun walkZ(v: View) {
+    if (v === root || v === settings || v === pageView || v is Smoke || v is Reveal) {
+      if (v is ViewGroup) for (i in 0 until v.childCount) walkZ(v.getChildAt(i))
+      return
+    }
+    if (isChangingTag(v.tag)) {
+      if (v.translationZ >= smokeZ) v.translationZ = 0f
+    } else {
+      if (v.translationZ < frontZ) v.translationZ = frontZ
+    }
+    if (v is ViewGroup) for (i in 0 until v.childCount) walkZ(v.getChildAt(i))
+  }
+  walkZ(container)
+}
+
+// Every changing control updates only after the smoke front has passed over it
 private fun applyTheme() {
   val to = computePal()
   themeAnim?.end()
+  applySmokeZ(root)
+  if (settingsOpen) applySmokeZ(settings)
   if (!themeReady || root.width == 0) { themeReady = true; pal = to; applyFrame(); showPeers(); return }
   val from = pal
   val views = ArrayList<View>(); themed(root, views)
+  if (settingsOpen) themed(settings, views)
   val reach = Math.hypot(root.width.toDouble(), root.height.toDouble()).toFloat()
-  val front = reach * 1.2f
-  val total = 1700f; val fade = 260f
+  val front = reach * 1.45f
+  val total = 1700f; val afterPass = 180f; val fade = 260f
   val base = IntArray(2); root.getLocationInWindow(base)
   val delays = FloatArray(views.size) {
     val v = views[it]; val at = IntArray(2); v.getLocationInWindow(at)
     val cx = at[0] - base[0] + v.width / 2f; val cy = at[1] - base[1] + v.height / 2f
-    (Math.hypot((root.width - cx).toDouble(), cy.toDouble()).toFloat() / front).coerceAtMost(1f) * total
+    val arrival = (Math.hypot((root.width - cx).toDouble(), cy.toDouble()).toFloat() / front).coerceAtMost(1f) * total
+    arrival + afterPass
   }
   val last = FloatArray(views.size) { -1f }
   val burst = intArrayOf(to.pri, to.priC, to.secC, Tones.mix(to.pri, Color.WHITE, 0.4f))
   smoke.burst(burst); smoke2.burst(burst)
-  themeAnim = android.animation.ValueAnimator.ofFloat(0f, total + fade + 200f).apply {
-    duration = (total + fade + 200f).toLong()
+  themeAnim = android.animation.ValueAnimator.ofFloat(0f, total + afterPass + fade + 200f).apply {
+    duration = (total + afterPass + fade + 200f).toLong()
     interpolator = android.view.animation.LinearInterpolator()
     addUpdateListener {
       val ms = it.animatedValue as Float
       val rad = front * (ms / total).coerceAtMost(1f)
       bgReveal.show(to.bg, rad); if (settingsOpen) reveal2.show(to.bg, rad)
       for (i in views.indices) {
+        if (ms < delays[i]) continue
         val k = ((ms - delays[i]) / fade).coerceIn(0f, 1f)
         if (k != last[i]) { last[i] = k; pal = blend(from, to, k); restyle(views[i]) }
       }
@@ -148,7 +177,10 @@ private fun applyTheme() {
   }
 }
 
-private fun applyFrame() {''')
+private fun applyFrame() {
+  applySmokeZ(root)
+  if (settingsOpen) applySmokeZ(settings)
+}''')
 rx(r'walk\(root\)\s*showPeers\(\)', 'walk(root)')
 rep('segmented(listOf("System", "Light", "Dark"), mode) { prefs.edit().putInt("mode", it).apply(); applyTheme(); renderSettings() },',
     'segmented(listOf("System", "Light", "Dark"), mode) { prefs.edit().putInt("mode", it).apply(); applyTheme() },')
@@ -204,7 +236,7 @@ rx(r'private fun openSettings\(\) \{\s*renderSettings\(\)', '''private fun stagg
   for (i in 0 until settingsList.childCount) {
     val c = settingsList.getChildAt(i)
     c.alpha = 0f; c.translationY = dp(36).toFloat()
-    c.animate().alpha(1f).translationY(0f).setStartDelay(60L * i + 80).setDuration(420)
+    c.animate().alpha(1f).translationY(0f).setStartDelay(60L * i + 540).setDuration(420)
       .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
   }
 }
@@ -236,16 +268,22 @@ rep('air.clear(); names.clear();', 'air.clear(); names.clear(); popped.clear();'
 rep('float w = max(res.x, res.y) * 0.07;', 'float w = max(res.x, res.y) * (0.004 + 0.075 * t);')
 rep('float env = exp(-(x * x) / (2.0 * w * w)) * (1.0 - t);', 'float env = exp(-(x * x) / (2.0 * w * w)) * min(1.0, t * 8.0) * (1.0 - t);')
 
-# ---------- Plus menu File button: same ripple, and the picker grows out of the button ----------
-rep('setOnClickListener { showMenu(false); act() }', 'setOnClickListener { grabAt(it); showMenu(false); act() }')
+# ---------- Plus menu File button: ripple + expanding morph keeping icon visible ~0.5s longer ----------
+rep('setOnClickListener { showMenu(false); act() }', 'setOnClickListener { grabAt(it); showMenu(false); expandPicker() }')
 rx(r'startActivityForResult\(Intent\(Intent\.ACTION_OPEN_DOCUMENT\)\.setType\("\*/\*"\)\.addCategory\(Intent\.CATEGORY_OPENABLE\), 1\)\s*\}\s*item\(',
    'expandPicker()\n}\nitem(')
 rep('private fun fileName(u: Uri): String {', '''private val menuAt = IntArray(4)
+private var pickerMorph: FrameLayout? = null
+private var pickerBadge: TextView? = null
+private var pl = 0f; private var pt = 0f; private var pr = 0f; private var pb = 0f; private var prad = 0f
+
 private fun grabAt(v: View) { v.getLocationInWindow(menuAt); menuAt[2] = v.width; menuAt[3] = v.height }
 
 private fun rippleFrom(cx: Float, cy: Float) {
   buzz()
   if (Build.VERSION.SDK_INT < 33) return
+  val w = if (root.width > 0) root.width.toFloat() else resources.displayMetrics.widthPixels.toFloat()
+  val h = if (root.height > 0) root.height.toFloat() else resources.displayMetrics.heightPixels.toFloat()
   val shader = RuntimeShader("""
     uniform shader img; uniform float2 res; uniform float2 c; uniform float t; uniform float amp;
     half4 main(float2 p) {
@@ -258,7 +296,7 @@ private fun rippleFrom(cx: Float, cy: Float) {
       col.rgb += half3(0.2, 0.17, 0.3) * env * col.a;
       return col;
     }""")
-  shader.setFloatUniform("res", root.width.toFloat(), root.height.toFloat())
+  shader.setFloatUniform("res", w, h)
   shader.setFloatUniform("c", cx, cy)
   shader.setFloatUniform("amp", dp(50).toFloat())
   android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
@@ -276,25 +314,88 @@ private fun rippleFrom(cx: Float, cy: Float) {
 
 private fun expandPicker() {
   val base = IntArray(2); root.getLocationInWindow(base)
-  val cx = menuAt[0] - base[0] + menuAt[2] / 2f
-  val cy = menuAt[1] - base[1] + menuAt[3] / 2f
-  rippleFrom(cx, cy)
-  root.postDelayed({
-    val go = Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
-    try {
-      val o = android.app.ActivityOptions.makeClipRevealAnimation(root, (cx - menuAt[2] / 2f).toInt(), (cy - menuAt[3] / 2f).toInt(), menuAt[2], menuAt[3])
-      startActivityForResult(go, 1, o.toBundle())
-    } catch (e: Exception) { startActivityForResult(go, 1) }
-  }, 40)
+  val bw = if (menuAt[2] > 0) menuAt[2] else dp(52)
+  val bh = if (menuAt[3] > 0) menuAt[3] else dp(52)
+  val cx = menuAt[0] - base[0] + bw / 2f
+  val cy = menuAt[1] - base[1] + bh / 2f
+  root.post { rippleFrom(cx, cy) }
+
+  var badge = pickerBadge
+  val overlay = pickerMorph ?: FrameLayout(this).apply {
+    elevation = dp(40).toFloat()
+    translationZ = dp(40).toFloat()
+    val tv = TextView(this@MainActivity).apply {
+      text = "\uD83D\uDCC4"
+      textSize = 26f
+      gravity = Gravity.CENTER
+    }
+    badge = tv
+    pickerBadge = tv
+    addView(tv, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER))
+    pickerMorph = this
+    root.addView(this, FrameLayout.LayoutParams(-1, -1))
+  }
+  overlay.background = GradientDrawable().apply {
+    setColor(pal.sc)
+    cornerRadius = bh / 2f
+  }
+  badge?.apply {
+    setTextColor(pal.onSecC)
+    alpha = 1f
+    scaleX = 1f
+    scaleY = 1f
+  }
+  overlay.alpha = 0.96f
+  overlay.visibility = View.VISIBLE
+
+  val w = if (root.width > 0) root.width.toFloat() else resources.displayMetrics.widthPixels.toFloat()
+  val h = if (root.height > 0) root.height.toFloat() else resources.displayMetrics.heightPixels.toFloat()
+  val left = cx - bw / 2f
+  val top = cy - bh / 2f
+  val btn = floatArrayOf(left, top, left + bw, top + bh, bh / 2f)
+  val full = floatArrayOf(0f, 0f, w, h, dp(24).toFloat())
+
+  overlay.clipToOutline = true
+  overlay.outlineProvider = object : ViewOutlineProvider() {
+    override fun getOutline(v: View, o: Outline) { o.setRoundRect(pl.toInt(), pt.toInt(), pr.toInt(), pb.toInt(), prad) }
+  }
+
+  // Starts expanding right away while keeping the file icon visible for ~0.5s longer
+  android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+    duration = 1020
+    interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+    addUpdateListener {
+      val t = it.animatedValue as Float
+      pl = btn[0] + (full[0] - btn[0]) * t
+      pt = btn[1] + (full[1] - btn[1]) * t
+      pr = btn[2] + (full[2] - btn[2]) * t
+      pb = btn[3] + (full[3] - btn[3]) * t
+      prad = btn[4] + (full[4] - btn[4]) * t
+      overlay.invalidateOutline()
+      badge?.alpha = if (t < 0.55f) 1f else (1f - (t - 0.55f) / 0.45f).coerceIn(0f, 1f)
+    }
+    addListener(object : android.animation.AnimatorListenerAdapter() {
+      override fun onAnimationEnd(an: android.animation.Animator) {
+        val go = Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+        try { startActivityForResult(go, 1) } catch (e: Exception) {}
+        overlay.animate().alpha(0f).setDuration(220).withEndAction {
+          overlay.visibility = View.GONE
+          overlay.clipToOutline = false
+        }.start()
+      }
+    })
+    start()
+  }
 }
 
 private fun fileName(u: Uri): String {''')
 
-# ---------- Settings morphs out of the gear button (no ripple) ----------
+# ---------- Settings morphs out of the gear button (no ripple), keeping icon visible ~0.5s longer as it expands ----------
 rep(r'head.addView(icon("\u2699\uFE0E") { openSettings() }, LinearLayout.LayoutParams(dp(52), dp(52)))',
     r'''gear = icon("\u2699\uFE0E") { openSettings() }
               head.addView(gear, LinearLayout.LayoutParams(dp(52), dp(52)))''')
 rx(r'private fun openSettings\(\) \{.*?private fun closeSettings\(\) \{.*?\n\s*\}\n', '''private lateinit var gear: View
+private var settingsIconBadge: TextView? = null
 private var sl = 0f; private var st = 0f; private var sr = 0f; private var sb = 0f; private var srad = 0f
 
 private fun openSettings() {
@@ -306,7 +407,7 @@ private fun openSettings() {
 
 private fun closeSettings() { settingsOpen = false; morphSettings(false) }
 
-// The panel is a rounded shape that grows from the gear button to the full screen, and shrinks back into it
+// Expands immediately while keeping the gear icon visible inside for ~0.5s longer before settings rows fade in
 private fun morphSettings(opening: Boolean) {
   val g = IntArray(2); gear.getLocationInWindow(g)
   val b = IntArray(2); root.getLocationInWindow(b)
@@ -316,12 +417,24 @@ private fun morphSettings(opening: Boolean) {
   val a = if (opening) btn else full
   val z = if (opening) full else btn
   val content = (0 until settings.childCount).map { settings.getChildAt(it) }.firstOrNull { it is ScrollView }
+  val badge = settingsIconBadge ?: TextView(this).apply {
+    text = "\u2699\uFE0E"
+    textSize = 26f
+    gravity = Gravity.CENTER
+    translationZ = dp(35).toFloat()
+    settingsIconBadge = this
+    settings.addView(this, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER))
+  }
+  badge.setTextColor(pal.onSecC)
+  badge.visibility = if (opening) View.VISIBLE else View.GONE
+  badge.alpha = if (opening) 1f else 0f
+  content?.alpha = if (opening) 0f else 1f
   settings.clipToOutline = true
   settings.outlineProvider = object : ViewOutlineProvider() {
     override fun getOutline(v: View, o: Outline) { o.setRoundRect(sl.toInt(), st.toInt(), sr.toInt(), sb.toInt(), srad) }
   }
   android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-    duration = 520
+    duration = 1020
     interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
     addUpdateListener {
       val t = it.animatedValue as Float
@@ -329,10 +442,16 @@ private fun morphSettings(opening: Boolean) {
       sr = a[2] + (z[2] - a[2]) * t; sb = a[3] + (z[3] - a[3]) * t
       srad = a[4] + (z[4] - a[4]) * t
       settings.invalidateOutline()
-      content?.alpha = if (opening) ((t - 0.25f) / 0.75f).coerceIn(0f, 1f) else (1f - t * 2f).coerceIn(0f, 1f)
+      if (opening) {
+        badge.alpha = if (t < 0.55f) 1f else (1f - (t - 0.55f) / 0.45f).coerceIn(0f, 1f)
+        content?.alpha = if (t < 0.55f) 0f else ((t - 0.55f) / 0.45f).coerceIn(0f, 1f)
+      } else {
+        content?.alpha = (1f - t * 2f).coerceIn(0f, 1f)
+      }
     }
     addListener(object : android.animation.AnimatorListenerAdapter() {
       override fun onAnimationEnd(an: android.animation.Animator) {
+        badge.visibility = View.GONE
         if (opening) { settings.clipToOutline = false; content?.alpha = 1f }
         else if (!settingsOpen) settings.visibility = View.GONE
       }
