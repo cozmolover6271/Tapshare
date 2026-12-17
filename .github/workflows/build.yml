@@ -2,7 +2,7 @@ name: Build TapShare
 on:
   workflow_dispatch:
   push:
-      paths-ignore:
+    paths-ignore:
       - 'tapshare_pc.py'
       - '.github/workflows/build-pc.yml'
       - '!tapshare_pc.py'
