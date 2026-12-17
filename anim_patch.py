@@ -227,6 +227,8 @@ rep('setOnClickListener { prefs.edit().putInt("accent", a).apply(); applyTheme()
                   }''')
 
 # ---------- Sliding thumb for System / Light / Dark theme pills ----------
+rep('private fun segmented(opts: List<String>, sel: Int, pick: (Int) -> Unit): LinearLayout {',
+    'private fun segmented(opts: List<String>, sel: Int, pick: (Int) -> Unit): View {')
 rep('val last = opts.size - 1', '''val last = opts.size - 1
               val segs = ArrayList<TextView>()
               val slider = FrameLayout(this)
@@ -349,7 +351,7 @@ rep('for (b2 in listOf(tapTab, airTab)) bar.addView(b2, LinearLayout.LayoutParam
               }''')
 rep('val hit = if (w) airTab else tapTab',
     '''val hit = if (w) airTab else tapTab
-              val barParent = bar.getChildAt(0) as? FrameLayout
+              val barParent = (root.findViewWithTag<View>("bar") as? ViewGroup)?.getChildAt(0) as? FrameLayout
               val pillView = barParent?.getChildAt(0)
               if (pillView != null && hit.width > 0) {
                 val lp = pillView.layoutParams as FrameLayout.LayoutParams
