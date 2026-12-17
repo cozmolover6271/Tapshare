@@ -5,8 +5,6 @@ on:
     paths-ignore:
       - 'tapshare_pc.py'
       - '.github/workflows/build-pc.yml'
-      - '!tapshare_pc.py'
-      - '!.github/workflows/build-pc.yml'
 permissions:
   contents: write
 jobs:
