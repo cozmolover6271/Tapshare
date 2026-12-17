@@ -126,7 +126,7 @@ settings.addView(reveal2, FrameLayout.LayoutParams(-1, -1))
 settings.addView(smoke2, FrameLayout.LayoutParams(-1, -1))''')
 
 # ---------- Theme change travels across the screen with the smoke ----------
-rx(r'private fun applyTheme\(\) \{\s*pal = computePal\(\)', '''private lateinit var pageView: ScrollView
+replace_fn('applyTheme', '''private lateinit var pageView: ScrollView
 private var themeReady = false
 private lateinit var smoke: Smoke
 private lateinit var smoke2: Smoke
