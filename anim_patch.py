@@ -216,7 +216,7 @@ private fun applyFrame() {
   applySmokeZ(root)
   if (settingsOpen) applySmokeZ(settings)
 }''')
-rx(r'walk\(root\)\s*showPeers\(\)', 'walk(root)')
+s = re.sub(r'walk\(root\)\s*showPeers\(\)', 'walk(root)', s, count=1)
 rep('segmented(listOf("System", "Light", "Dark"), mode) { prefs.edit().putInt("mode", it).apply(); applyTheme(); renderSettings() },',
     'segmented(listOf("System", "Light", "Dark"), mode) { prefs.edit().putInt("mode", it).apply(); applyTheme() },')
 rep('setOnClickListener { prefs.edit().putInt("accent", a).apply(); applyTheme(); renderSettings() }', '''setOnClickListener { v ->
